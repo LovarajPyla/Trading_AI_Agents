@@ -62,7 +62,7 @@ def test_domain_has_no_forbidden_imports_or_wall_clock_calls() -> None:
 
 def test_domain_uses_no_float_annotations_or_calls() -> None:
     # Only error_timestamps_mono uses float (monotonic seconds, never money/prices/rates).
-    money_modules = ["costs.py", "risk_checks.py", "order_gate.py", "auth.py"]
+    money_modules = ["costs.py", "risk_checks.py", "order_gate.py", "auth.py", "holdout.py"]
     for name in money_modules:
         path = DOMAIN_DIR / name
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)

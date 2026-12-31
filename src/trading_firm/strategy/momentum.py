@@ -1,11 +1,16 @@
-"""NIFTY 100 cross-sectional momentum signal with point-in-time membership and AI veto hook (PDF Part 5)."""
+"""NIFTY 100 cross-sectional momentum signal with non-substituting AI veto and exact Decimal weights."""
 
 from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal
 
 import pandas as pd
 
 from trading_firm.config import StrategyConfig
 from trading_firm.strategy.regime import compute_exposure_scale
+
+_Q6 = Decimal("0.000001")
+_HUNDRED = Decimal("100")
 
 
 def active_members_on_date(membership_df: pd.DataFrame, as_of_date: str) -> set[str]:
@@ -23,11 +28,15 @@ def compute_momentum_target_weights(
     cfg: StrategyConfig,
     *,
     veto_symbols: set[str] | None = None,
-    max_position_pct: float = 10.0,
+    max_position_pct: float | Decimal = Decimal("10.0"),
 ) -> tuple[dict[str, float], list[str]]:
     """Compute target portfolio weights strictly using data <= as_of_date.
 
-    Returns (target_weights_dict, vetoed_symbols_encountered).
+    AI veto invariant (Slice A / D1):
+    1. Select top-N positive-momentum stocks FIRST (independent of veto set).
+    2. Compute per-slot equal weight from the UNVETOED basket size N.
+    3. Remove any vetoed symbol — leaving its slot in CASH (never substitute rank #N+1
+       and never rescale/increase any remaining stock's weight).
     """
     if close_upto_t.empty or len(close_upto_t) < cfg.min_lookback_days + cfg.skip_recent_days:
         return {}, []
@@ -40,50 +49,62 @@ def compute_momentum_target_weights(
     end_idx = -(skip + 1)
     start_idx = -lookback
     members = active_members_on_date(membership_df, as_of_date)
-    scores: list[tuple[str, float]] = []
+    scores: list[tuple[str, Decimal]] = []
 
     for sym in close_upto_t.columns:
         if members and sym not in members:
             continue
         series = close_upto_t[sym]
-        p_end = float(series.iloc[end_idx])
-        p_start = float(series.iloc[start_idx])
-        if pd.isna(p_end) or pd.isna(p_start) or p_start <= 0 or p_end <= 0:
+        raw_end = series.iloc[end_idx]
+        raw_start = series.iloc[start_idx]
+        if pd.isna(raw_end) or pd.isna(raw_start):
             continue
-        scores.append((str(sym), (p_end / p_start) - 1.0))
+        p_end = Decimal(str(raw_end))
+        p_start = Decimal(str(raw_start))
+        if p_start <= Decimal("0") or p_end <= Decimal("0"):
+            continue
+        scores.append((str(sym), (p_end / p_start) - Decimal("1")))
 
     scores.sort(key=lambda x: (-x[1], x[0]))
     if not scores:
         return {}, []
 
-    veto_set = veto_symbols if (cfg.enable_ai_veto and veto_symbols) else set()
-    selected: list[str] = []
-    vetoed_hit: list[str] = []
-
+    # Step 1: Select top-N positive momentum stocks WITHOUT looking at veto_set
+    candidates: list[str] = []
     for sym, ret_score in scores:
-        if len(selected) >= cfg.top_n_holdings:
+        if len(candidates) >= cfg.top_n_holdings:
             break
-        if ret_score <= 0:
-            # Prefer positive momentum; skip strictly negative trailing performers
+        if ret_score <= Decimal("0"):
             continue
+        candidates.append(sym)
+
+    if not candidates:
+        return {}, []
+
+    # Step 2: Compute equal per-slot Decimal weight from original basket size len(candidates)
+    exposure = Decimal(
+        str(
+            compute_exposure_scale(
+                ewma_ann_vol,
+                target_vol_pct=cfg.ewma_vol_target_pct,
+                max_gross_exposure_pct=cfg.max_gross_exposure_pct,
+            )
+        )
+    )
+    cap_w = Decimal(str(max_position_pct)) / _HUNDRED
+    slot_w = min(exposure / Decimal(len(candidates)), cap_w).quantize(_Q6, rounding=ROUND_HALF_UP)
+
+    # Step 3: Remove vetoed symbols (leave slot in cash — NEVER substitute or upsize!)
+    veto_set = veto_symbols if (cfg.enable_ai_veto and veto_symbols) else set()
+    vetoed_hit: list[str] = []
+    weights: dict[str, float] = {}
+    for sym in candidates:
         if sym in veto_set:
             vetoed_hit.append(sym)
-            continue  # AI veto can ONLY block a buy, never add or upsize
-        selected.append(sym)
+            continue
+        weights[sym] = float(slot_w)
 
-    if not selected:
-        return {}, vetoed_hit
-
-    exposure = compute_exposure_scale(
-        ewma_ann_vol,
-        target_vol_pct=cfg.ewma_vol_target_pct,
-        max_gross_exposure_pct=cfg.max_gross_exposure_pct,
-    )
-    cap_w = max_position_pct / 100.0
-    raw_w = exposure / len(selected)
-    # Never violate per-stock cap (leave residual in cash rather than over-allocating)
-    w = min(raw_w, cap_w)
-    return {sym: round(w, 6) for sym in selected}, vetoed_hit
+    return weights, vetoed_hit
 
 
 def apply_no_trade_band(

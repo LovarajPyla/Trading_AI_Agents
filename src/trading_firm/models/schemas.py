@@ -234,6 +234,13 @@ class BacktestReport(BaseModel):
     in_sample: BacktestMetrics
     unseen_holdout: BacktestMetrics
     no_veto_comparison: BacktestMetrics | None = None
+    no_veto_checksum: str = ""
+    vetoed_trades: list[dict[str, Any]] = Field(default_factory=list)
+    holdout_start: str = ""
+    holdout_status: str = "SEALED_UNUSED"
+    holdout_contaminated: bool = False
+    in_sample_only: bool = False
+    evaluated_at: str = ""
     future_invariance_passed: bool
     determinism_passed: bool
     pit_membership_used: bool

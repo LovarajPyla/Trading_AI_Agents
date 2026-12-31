@@ -191,7 +191,17 @@ class TradingFirm:
 
     # ---- Full Firm Operations ----
 
-    def run_backtest(self, *, veto_symbols: set[str] | None = None) -> BacktestReport:
+    def run_backtest(
+        self,
+        *,
+        veto_symbols: set[str] | None = None,
+        in_sample_only: bool = False,
+    ) -> BacktestReport:
+        from trading_firm.adapters.clock import SystemClock
+        from trading_firm.adapters.holdout_sqlite import SqliteHoldoutRegistry
+        from trading_firm.domain.holdout import build_holdout_split, build_strategy_version
+
+        clk = SystemClock()
         close_df = self.data_store.get_close_matrix()
         membership_df = self.data_store.get_membership_df()
         benchmark = self.data_store.get_benchmark()
@@ -199,16 +209,47 @@ class TradingFirm:
             veto_symbols = {
                 a["symbol"] for a in self.data_store.get_announcements() if a.get("veto")
             }
+        schedules = self.config.to_domain_cost_schedules()
         report = run_backtest_suite(
             close_df,
             membership_df,
             benchmark,
             self.config.strategy,
             self.config.costs,
-            initial_capital_inr=float(self.config.firm.initial_capital_inr),
-            max_position_pct=float(self.config.risk_limits.max_position_pct),
+            initial_capital_inr=self.config.to_decimal_capital(),
+            max_position_pct=self.config.risk_limits.max_position_pct,
             veto_symbols=veto_symbols,
+            cost_schedules=schedules,
+            holdout_start=self.config.strategy.holdout_start,
+            in_sample_only=in_sample_only,
+            clock=clk,
         )
+        registry = SqliteHoldoutRegistry(db_path=self.config.db_file, clock=clk)
+        split = build_holdout_split(self.config.strategy.holdout_start)
+        status = registry.lineage_status(self.config.strategy.name, split.config_hash)
+        report.holdout_status = status.value
+        report.holdout_contaminated = status.value == "BURNED_LINEAGE"
+        if not in_sample_only:
+            # Record sealed evaluation metadata once per version without silently overwriting existing seal
+            ver = build_strategy_version(
+                lineage_family_id=self.config.strategy.name,
+                code_hash="slice_a_v1",
+                params=self.config.strategy.model_dump(mode="json"),
+                data_snapshot_hash=report.checksum,
+                holdout_split=split,
+            )
+            if registry.get_evaluation(ver.strategy_version_hash) is None:
+                rec = registry.record_evaluation(
+                    ver,
+                    {
+                        "total_return_pct": str(report.unseen_holdout.total_return_pct),
+                        "total_costs_inr": str(report.unseen_holdout.total_costs_inr),
+                        "vetoed_signals": report.unseen_holdout.vetoed_signals,
+                        "checksum": report.checksum,
+                    },
+                )
+                report.holdout_status = rec.status.value
+                report.holdout_contaminated = rec.contaminated
         self.last_backtest = report
         self._save_snapshot("last_backtest", report.model_dump_json())
         return report

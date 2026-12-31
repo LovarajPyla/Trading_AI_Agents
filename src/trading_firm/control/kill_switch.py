@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 
 from trading_firm.control.audit_log import AuditLog
 from trading_firm.models.permissions import PermissionAction, require_permission
@@ -78,7 +78,7 @@ class KillSwitch:
                     armed=True,
                     reason="Kill switch state file missing — failing closed",
                     triggered_by="system",
-                    triggered_at=datetime.now(timezone.utc),
+                    triggered_at=datetime.now(UTC),
                     source="fail_closed",
                 )
             raw = self.state_path.read_text(encoding="utf-8")
@@ -91,7 +91,7 @@ class KillSwitch:
                 armed=True,
                 reason=f"Kill switch unreadable ({exc}) — failing closed",
                 triggered_by="system",
-                triggered_at=datetime.now(timezone.utc),
+                triggered_at=datetime.now(UTC),
                 source="fail_closed",
             )
 
@@ -145,7 +145,7 @@ class KillSwitch:
                 armed=True,
                 reason=reason,
                 triggered_by=actor.value,
-                triggered_at=datetime.now(timezone.utc),
+                triggered_at=datetime.now(UTC),
                 source=source,
                 cancelled_pending_orders=cancelled,
                 error_streak=current.error_streak if current.source != "fail_closed" else 0,
@@ -220,7 +220,7 @@ class KillSwitch:
                 source="normal",
                 cancelled_pending_orders=0,
                 error_streak=0,
-                reset_at=datetime.now(timezone.utc),
+                reset_at=datetime.now(UTC),
                 reset_by=actor.value,
             )
             self._write_state(new_state)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from trading_firm.models.schemas import (
     ApprovalItem,
     BacktestReport,
     DepartmentName,
+    DepartmentRunResult,
     FillReport,
     FirmCycleResult,
     GateStatus,
@@ -116,7 +117,7 @@ class TradingFirm:
     def _save_snapshot(self, key: str, payload_json: str) -> None:
         import sqlite3
 
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
         with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
             conn.execute(
                 """
@@ -252,7 +253,7 @@ class TradingFirm:
             res = FirmCycleResult(
                 run_id=run_id,
                 goal=goal,
-                finished_at=datetime.now(timezone.utc),
+                finished_at=datetime.now(UTC),
                 status="BLOCKED_KILL_SWITCH",
                 kill_switch_armed=True,
                 escalations=[str(exc)],
@@ -445,7 +446,7 @@ class TradingFirm:
             held_qty = {p.symbol: p.quantity for p in snap.positions}
             target_weights = bt_report.latest_target_weights
             # Cap order count cleanly so demo approval queue stays focused and within daily order cap
-            now_utc = datetime.now(timezone.utc)
+            now_utc = datetime.now(UTC)
             orders: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
             veto_note = f" (vetoed: {', '.join(bt_report.vetoed_symbols)})" if bt_report.vetoed_symbols else ""
@@ -624,7 +625,7 @@ class TradingFirm:
         result = FirmCycleResult(
             run_id=run_id,
             goal=goal,
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
             status=status,
             kill_switch_armed=self.kill_switch.is_armed(),
             research=research,

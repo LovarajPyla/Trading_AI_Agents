@@ -12,7 +12,8 @@ Enforces:
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from trading_firm.agents.spec_loader import SpecCatalog
 from trading_firm.config import FirmConfig

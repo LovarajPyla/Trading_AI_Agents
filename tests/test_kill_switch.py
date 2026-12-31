@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -22,7 +22,7 @@ def _sample_order(symbol: str = "RELIANCE", qty: int = 10, price: float = 2000.0
         limit_price=price,
         last_price=price,
         stop_loss_price=price * 0.96,
-        data_timestamp=datetime.now(timezone.utc),
+        data_timestamp=datetime.now(UTC),
     )
 
 

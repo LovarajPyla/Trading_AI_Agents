@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ def _canonical_json(data: dict[str, Any]) -> str:
 
 
 def _compute_hash(prev_hash: str, timestamp: str, actor: str, event_type: str, payload_json: str) -> str:
-    raw = f"{prev_hash}|{timestamp}|{actor}|{event_type}|{payload_json}".encode("utf-8")
+    raw = f"{prev_hash}|{timestamp}|{actor}|{event_type}|{payload_json}".encode()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -85,7 +85,7 @@ class AuditLog:
         severity: str = "INFO",
     ) -> dict[str, Any]:
         actor_str = actor.value if isinstance(actor, ActorType) else str(actor)
-        ts = datetime.now(timezone.utc).isoformat()
+        ts = datetime.now(UTC).isoformat()
         payload_json = _canonical_json(payload or {})
 
         with self._lock, self._connect() as conn:

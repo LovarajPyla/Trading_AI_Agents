@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 from trading_firm.models.schemas import ActorType
 
 
-class PermissionAction(str, Enum):
+class PermissionAction(StrEnum):
     ASSIGN_TASKS = "assign_tasks"
     STOP_AGENT = "stop_agent"
     READ_DATA = "read_data"

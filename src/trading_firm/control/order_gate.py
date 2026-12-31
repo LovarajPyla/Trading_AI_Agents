@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from trading_firm.broker.base import BrokerAdapter
 from trading_firm.config import RiskLimitsConfig
@@ -55,14 +55,14 @@ class OrderGate:
         self._seen_idempotency_keys: set[str] = set()
         self._recent_order_timestamps: deque[float] = deque()
         self._daily_order_count = 0
-        self._day = datetime.now(timezone.utc).date().isoformat()
+        self._day = datetime.now(UTC).date().isoformat()
 
     def register_symbols(self, symbols: set[str]) -> None:
         with self._lock:
             self.known_symbols.update(symbols)
 
     def _roll_day_if_needed(self) -> None:
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         if today != self._day:
             self._day = today
             self._daily_order_count = 0
@@ -104,7 +104,7 @@ class OrderGate:
         auto_trip_on_breach: bool = True,
     ) -> OrderCheckResult:
         """Evaluate every deterministic risk and sanity check without executing."""
-        now_dt = now or datetime.now(timezone.utc)
+        now_dt = now or datetime.now(UTC)
         checks: dict[str, bool] = {}
         reasons: list[str] = []
 
@@ -139,7 +139,7 @@ class OrderGate:
             reasons.append("Quantity, limit price, and last price must all be positive")
 
         # 6. Stale data check
-        age_sec = (now_dt - order.data_timestamp.astimezone(timezone.utc)).total_seconds()
+        age_sec = (now_dt - order.data_timestamp.astimezone(UTC)).total_seconds()
         checks["fresh_data"] = age_sec <= self.limits.max_data_age_seconds
         if not checks["fresh_data"]:
             msg = f"Stale market data for {order.symbol} ({age_sec:.0f}s old > {self.limits.max_data_age_seconds}s)"

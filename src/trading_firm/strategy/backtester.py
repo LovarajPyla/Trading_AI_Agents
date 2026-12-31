@@ -339,9 +339,8 @@ def verify_future_invariance(
         veto_symbols=veto_symbols,
     )
     for d, w in base["signals_history"].items():
-        if d <= cutoff_date:
-            if perturbed["signals_history"].get(d) != w:
-                return False
+        if d <= cutoff_date and perturbed["signals_history"].get(d) != w:
+            return False
     return True
 
 

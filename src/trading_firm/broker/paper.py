@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from trading_firm.config import CostModelConfig
@@ -39,7 +39,7 @@ class PaperBroker:
         return conn
 
     def _init_schema(self) -> None:
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -98,7 +98,7 @@ class PaperBroker:
 
         notional = round(fill_price * order.quantity, 2)
         costs = compute_india_equity_costs(notional, order.side, self.cost_config)
-        filled_at = datetime.now(timezone.utc)
+        filled_at = datetime.now(UTC)
 
         with self._lock, self._connect() as conn:
             acct = conn.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
@@ -212,7 +212,7 @@ class PaperBroker:
                 )
 
     def get_portfolio_snapshot(self, latest_prices: dict[str, float] | None = None) -> PortfolioSnapshot:
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         with self._lock, self._connect() as conn:
             acct = conn.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
             rows = conn.execute("SELECT * FROM paper_positions ORDER BY symbol").fetchall()

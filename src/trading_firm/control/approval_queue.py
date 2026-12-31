@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +80,7 @@ class ApprovalQueue:
         )
 
     def expire_stale(self) -> int:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT approval_id, expires_at FROM approvals WHERE status = 'PENDING'"
@@ -121,7 +121,7 @@ class ApprovalQueue:
         run_id: str | None = None,
         timeout_hours: int | None = None,
     ) -> ApprovalItem:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expires = now + timedelta(hours=timeout_hours or self.timeout_hours)
         item = ApprovalItem(
             kind=kind,
@@ -220,7 +220,7 @@ class ApprovalQueue:
             raise ValueError(f"Approval item '{approval_id}' is already {item.status}")
 
         new_status = "APPROVED" if approve else "REJECTED"
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -273,7 +273,7 @@ class ApprovalQueue:
         return updated
 
     def cancel_all_pending(self, reason: str = "Kill switch triggered") -> int:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """

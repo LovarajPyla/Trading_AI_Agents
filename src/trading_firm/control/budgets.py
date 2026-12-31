@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from trading_firm.config import GovernanceConfig
 from trading_firm.control.audit_log import AuditLog
@@ -20,12 +20,12 @@ class BudgetTracker:
         self.config = config
         self.audit_log = audit_log
         self._lock = threading.Lock()
-        self._day = datetime.now(timezone.utc).date().isoformat()
+        self._day = datetime.now(UTC).date().isoformat()
         self._daily_spend_usd = 0.0
         self._daily_tokens = 0
 
     def _roll_day_if_needed(self) -> None:
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         if today != self._day:
             self._day = today
             self._daily_spend_usd = 0.0

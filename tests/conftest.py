@@ -16,9 +16,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def firm(tmp_path: Path) -> TradingFirm:
     cfg = load_config(PROJECT_ROOT)
-    # Isolate DB and kill switch file inside tmp_path per test
+    # Isolate DB, kill switch file, and audit anchor inside tmp_path per test
     cfg.firm.db_path = str(tmp_path / "firm.db")
     cfg.firm.kill_switch_file = str(tmp_path / "kill_switch.state")
+    cfg.firm.audit_anchor_file = str(tmp_path / "audit_anchors.jsonl")
     return TradingFirm(cfg)
 
 

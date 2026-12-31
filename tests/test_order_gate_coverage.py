@@ -200,13 +200,37 @@ def test_order_gate_remaining_branches(tmp_path: Path) -> None:
     apr1 = signer.sign(approval_id="a1", order=ord1, owner_id="own", approved_at=NOW, expires_at=NOW + timedelta(hours=1))
     with pytest.raises(RuntimeError, match="broker socket down"):
         gate.execute(apr1)
-    assert idem.exists("i1") is False
+    # F2 invariant: ambiguous broker error marks key UNKNOWN (never auto-retried / released!)
+    assert idem.exists("i1") is True
+    assert idem.list_unresolved() == [("i1", "o1", "UNKNOWN")]
+    # When broker lookup reports the fill, resolve_unresolved_orders marks it EXECUTED
+    broker.fills.append(Fill("f_lookup", "o1", "TCS", OrderSide.BUY, 1, Decimal("100"), Decimal("100"), Decimal("100"), Decimal("0"), Decimal("0"), NOW))
+    assert gate.resolve_unresolved_orders() == [("i1", "EXECUTED")]
+    assert idem.list_unresolved() == []
 
-    # 2. Fresh approval after error succeeds + get_fills + day rollover + race claim/consume rejection
+    # 2. Fresh order + approval after resolution succeeds + get_fills + day rollover + race claim/consume rejection
     broker.fail = False
-    apr1b = signer.sign(approval_id="a1b", order=ord1, owner_id="own", approved_at=NOW, expires_at=NOW + timedelta(hours=1))
+    ord1b = OrderRequest("o1b", "i1b", "TCS", OrderSide.BUY, 1, Decimal("100"), Decimal("100"), NOW)
+    apr1b = signer.sign(approval_id="a1b", order=ord1b, owner_id="own", approved_at=NOW, expires_at=NOW + timedelta(hours=1))
     gate.execute(apr1b)
-    assert len(gate.get_fills()) == 1
+    assert len(gate.get_fills()) == 2
+    # Cover atomic_claim rejection branch on OrderGate
+    class _RejectAtomic:
+        def claim_and_consume(self, **_kw: object) -> tuple[bool, str]:
+            return False, "conflict"
+
+    gate_atomic_fail = OrderGate(
+        broker=broker, kill_switch_reader=ks.reader, kill_switch_trigger=ks.triggerer,
+        control_actor=ctrl, token_service=tokens, approval_signer=signer,
+        used_approvals=InMemoryUsedApprovalStore(), idempotency_store=InMemoryIdempotencyStore(),
+        atomic_claim=_RejectAtomic(),
+        reconciliation=rec, audit_log=audit, clock=clk, limits=RiskLimits(),
+        known_symbols=frozenset({"TCS"}),
+    )
+    ord1c = OrderRequest("o1c", "i1c", "TCS", OrderSide.BUY, 1, Decimal("100"), Decimal("100"), NOW)
+    apr1c = signer.sign(approval_id="a1c", order=ord1c, owner_id="own", approved_at=NOW, expires_at=NOW + timedelta(hours=1))
+    with pytest.raises(OrderRejectedError):
+        gate_atomic_fail.execute(apr1c)
     clk.advance(86500)
     gate.reconcile()
 

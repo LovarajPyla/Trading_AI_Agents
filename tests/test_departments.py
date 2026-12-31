@@ -26,7 +26,9 @@ def test_full_cycle_passes_all_departments_with_independent_models(firm: Trading
         RoleName.AUTHORISER,
     }
     # Prompt injection in synthetic RELIANCE headline must have been flagged and logged
-    flagged = firm.audit_log.list_events(event_type="prompt_injection_flagged")
+    flagged = [
+        e for e in firm.audit_log.list_events(limit=200) if e.event_type == "prompt_injection_flagged"
+    ]
     assert len(flagged) >= 1
 
 

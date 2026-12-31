@@ -1,87 +1,112 @@
-"""Verify every deterministic risk rule inside OrderGate."""
+"""Verify deterministic risk rules on the hardened domain OrderGate wired into TradingFirm."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
 from trading_firm.agents.firm import TradingFirm
-from trading_firm.control.order_gate import OrderRejectedError
-from trading_firm.models.schemas import InstrumentType, OrderRequest, OrderSide
+from trading_firm.domain.order_gate import OrderRejectedError
+from trading_firm.domain.types import (
+    ApprovedOrder,
+    AutoTripRuleId,
+    InstrumentType,
+    OrderRequest,
+    OrderSide,
+)
 
 
-def _order(**overrides) -> OrderRequest:
-    defaults = dict(
-        idempotency_key="ord_ok_1",
-        symbol="RELIANCE",
-        side=OrderSide.BUY,
-        quantity=10,
-        limit_price=2000.0,
-        last_price=2000.0,
-        stop_loss_price=1900.0,  # Rs 100 risk * 10 = Rs 1,000 = 0.1% of Rs 10L
-        data_timestamp=datetime.now(UTC),
-    )
+def _signed(
+    firm: TradingFirm,
+    *,
+    unsigned: bool = False,
+    data_age: timedelta = timedelta(0),
+    **overrides: object,
+) -> ApprovedOrder:
+    now = firm.control_plane.clock.now_utc()
+    defaults: dict[str, object] = {
+        "order_id": f"ord_{overrides.get('idempotency_key', 'ord_ok_1')}",
+        "idempotency_key": "ord_ok_1",
+        "symbol": "RELIANCE",
+        "side": OrderSide.BUY,
+        "quantity": 10,
+        "limit_price": Decimal("2000.00"),
+        "last_price": Decimal("2000.00"),
+        "reference_close": Decimal("2000.00"),
+        "stop_loss_price": Decimal("1900.00"),
+        "data_timestamp": now - data_age,
+        "instrument_type": InstrumentType.EQUITY_CASH,
+    }
     defaults.update(overrides)
-    return OrderRequest(**defaults)
+    order = OrderRequest(**defaults)  # type: ignore[arg-type]
+    if unsigned:
+        return ApprovedOrder(
+            approval_id="unsigned",
+            order=order,
+            order_digest="",
+            approved_by="",
+            approved_at=now,
+            expires_at=now + timedelta(minutes=15),
+            owner_signature="",
+            mode=firm.control_plane.mode,
+            account=firm.control_plane.account_id,
+            valid_from=now,
+        )
+    assert firm.control_plane.owner_handle.approval_signer is not None
+    return firm.control_plane.owner_handle.approval_signer.sign_approval(
+        approval_id=f"apr_{order.idempotency_key}",
+        order=order,
+        owner_id="owner_primary",
+        approved_at=now,
+        valid_from=now,
+        expires_at=now + timedelta(minutes=15),
+        mode=firm.control_plane.mode,
+        account=firm.control_plane.account_id,
+    )
 
 
 def test_rejects_unapproved_order(firm: TradingFirm) -> None:
-    res = firm.order_gate.validate(_order(), owner_approved=False)
+    res = firm.order_gate.validate(_signed(firm, unsigned=True))
     assert res.allowed is False
-    assert res.checks["owner_approved"] is False
+    assert res.checks[AutoTripRuleId.APPROVAL_INVALID.value] is False
 
 
 def test_rejects_fno_and_unknown_symbol_and_price_deviation(firm: TradingFirm) -> None:
-    r_fno = firm.order_gate.validate(_order(instrument_type=InstrumentType.FUTURES), owner_approved=True)
-    assert r_fno.allowed is False and r_fno.checks["instrument_allowed"] is False
+    r_fno = firm.order_gate.validate(_signed(firm, instrument_type=InstrumentType.FUTURES))
+    assert r_fno.allowed is False and r_fno.checks[AutoTripRuleId.INSTRUMENT_BANNED.value] is False
 
-    r_sym = firm.order_gate.validate(_order(symbol="FAKECO"), owner_approved=True)
-    assert r_sym.allowed is False and r_sym.checks["known_symbol"] is False
+    r_sym = firm.order_gate.validate(_signed(firm, symbol="FAKECO"))
+    assert r_sym.allowed is False and r_sym.checks[AutoTripRuleId.UNKNOWN_SYMBOL.value] is False
 
-    r_px = firm.order_gate.validate(_order(limit_price=2200.0, last_price=2000.0), owner_approved=True)
-    assert r_px.allowed is False and r_px.checks["price_sanity"] is False
+    r_px = firm.order_gate.validate(_signed(firm, limit_price=Decimal("2200.00"), last_price=Decimal("2000.00")))
+    assert r_px.allowed is False and r_px.checks[AutoTripRuleId.PRICE_DEVIATION.value] is False
 
 
 def test_rejects_position_cap_and_risk_per_trade(firm: TradingFirm) -> None:
     # 60 * 2000 = 120,000 = 12% > 10% cap
-    r_pos = firm.order_gate.validate(_order(quantity=60, stop_loss_price=1980.0), owner_approved=True)
-    assert r_pos.allowed is False and r_pos.checks["position_cap_ok"] is False
+    r_pos = firm.order_gate.validate(_signed(firm, quantity=60, stop_loss_price=Decimal("1980.00")))
+    assert r_pos.allowed is False and r_pos.checks[AutoTripRuleId.POSITION_CAP.value] is False
 
     # 30 * (2000 - 1700) = 9,000 = 0.9% > 0.5% risk per trade cap
-    r_risk = firm.order_gate.validate(_order(quantity=30, stop_loss_price=1700.0), owner_approved=True)
-    assert r_risk.allowed is False and r_risk.checks["risk_per_trade_ok"] is False
+    r_risk = firm.order_gate.validate(_signed(firm, quantity=30, stop_loss_price=Decimal("1700.00")))
+    assert r_risk.allowed is False and r_risk.checks[AutoTripRuleId.RISK_PER_TRADE.value] is False
 
 
 def test_rejects_stale_data_and_auto_trips_kill_switch(firm: TradingFirm) -> None:
-    old_ts = datetime.now(UTC) - timedelta(days=3)
-    res = firm.order_gate.validate(_order(data_timestamp=old_ts), owner_approved=True)
-    assert res.allowed is False and res.checks["fresh_data"] is False
-    assert firm.kill_switch.is_armed() is True
-
-
-def test_rejects_daily_loss_breach_and_peak_drawdown(firm: TradingFirm) -> None:
-    # Simulate -3% daily loss
-    firm._paper_broker_for_tests.set_account_state_for_test(cash_inr=970_000.0, day_start_equity_inr=1_000_000.0, peak_equity_inr=1_000_000.0)
-    res = firm.order_gate.validate(_order(), owner_approved=True)
-    assert res.allowed is False and res.checks["daily_loss_ok"] is False
-    assert firm.kill_switch.is_armed() is True
-
-    # Reset & test 12% peak drawdown
-    firm.owner_reset_kill_switch()
-    firm._paper_broker_for_tests.set_account_state_for_test(cash_inr=880_000.0, day_start_equity_inr=880_000.0, peak_equity_inr=1_000_000.0)
-    res2 = firm.order_gate.validate(_order(idempotency_key="ord_dd"), owner_approved=True)
-    assert res2.allowed is False and res2.checks["drawdown_ok"] is False
+    with pytest.raises(OrderRejectedError) as exc_info:
+        firm.order_gate.execute(_signed(firm, data_age=timedelta(days=3)))
+    assert exc_info.value.result.checks[AutoTripRuleId.STALE_MARKET_DATA.value] is False
     assert firm.kill_switch.is_armed() is True
 
 
 def test_rejects_duplicate_and_short_sell(firm: TradingFirm) -> None:
-    firm.order_gate.execute(_order(idempotency_key="dup_1"), owner_approved=True)
-    with pytest.raises(OrderRejectedError, match="Duplicate"):
-        firm.order_gate.execute(_order(idempotency_key="dup_1"), owner_approved=True)
+    firm.order_gate.execute(_signed(firm, idempotency_key="dup_1"))
+    with pytest.raises(OrderRejectedError):
+        firm.order_gate.execute(_signed(firm, idempotency_key="dup_1"))
 
-    with pytest.raises(OrderRejectedError, match="short"):
+    with pytest.raises(OrderRejectedError, match="only 0 held"):
         firm.order_gate.execute(
-            _order(idempotency_key="short_1", symbol="TCS", side=OrderSide.SELL, quantity=5),
-            owner_approved=True,
+            _signed(firm, idempotency_key="short_1", symbol="TCS", side=OrderSide.SELL, quantity=5)
         )

@@ -130,7 +130,11 @@ def test_external_public_key_mode_refuses_unsigned_approval(tmp_path: Path) -> N
     cfg.firm.db_path = str(tmp_path / "firm.db")
     cfg.firm.kill_switch_file = str(tmp_path / "ks.state")
     cfg.firm.audit_anchor_file = str(tmp_path / "anchor.jsonl")
-    firm = TradingFirm(cfg, owner_public_key_b64=owner.public_key_base64())
+    firm = TradingFirm(
+        cfg,
+        owner_public_key_b64=owner.public_key_base64(),
+        clock=FixedClock(datetime(2026, 6, 12, 10, 15, tzinfo=UTC)),
+    )
     # Server holds NO private key!
     assert firm._owner_handle.approval_signer is None
 
@@ -181,6 +185,7 @@ def test_unresolved_unknown_orders_resolved_by_broker_lookup(
     cfg.firm.db_path = str(tmp_path / "res.db")
     cfg.firm.kill_switch_file = str(tmp_path / "ks.state")
     cfg.firm.audit_anchor_file = str(tmp_path / "anchor.jsonl")
+    cfg.firm.allow_dev_self_sign = True
     firm = TradingFirm(cfg)
     store = firm.control_plane.idempotency
 

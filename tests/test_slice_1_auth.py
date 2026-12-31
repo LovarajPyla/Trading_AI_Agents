@@ -60,6 +60,8 @@ def _make_firm(tmp_path: Path) -> TradingFirm:
     cfg = load_config(PROJECT_ROOT)
     cfg.firm.db_path = str(tmp_path / "firm.db")
     cfg.firm.kill_switch_file = str(tmp_path / "kill_switch.state")
+    cfg.firm.audit_anchor_file = str(tmp_path / "audit_anchors.jsonl")
+    cfg.firm.allow_dev_self_sign = True
     return TradingFirm(cfg)
 
 
@@ -331,4 +333,5 @@ def test_auth_config_bounds_loopback_totp_expiry_and_env_builder(
     monkeypatch.setenv("TRADING_FIRM_OWNER_TOTP_SECRET", TOTP_SECRET)
     svc = build_web_auth_from_env(db_path=tmp_path / "env_sessions.db", clock=clk)
     assert svc.config.owner_username == "owner"
+    svc.logout(None)
 

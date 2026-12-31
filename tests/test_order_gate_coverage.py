@@ -290,3 +290,23 @@ def test_order_gate_remaining_branches(tmp_path: Path) -> None:
         known_symbols=frozenset({"TCS"}),
     )
     assert gate_zero.close_all_positions(owner, "CONFIRM CLOSE ALL") == []
+    # Also cover close_all_positions skipping a duplicate idempotency key (try_claim -> False)
+    class _OnePosBroker(_FlakyBroker):
+        def get_snapshot(self, latest_prices: dict[str, Decimal] | None = None) -> PortfolioSnapshot:
+            base = super().get_snapshot(latest_prices)
+            return PortfolioSnapshot(
+                as_of=base.as_of, cash_inr=base.cash_inr, holdings_value_inr=base.holdings_value_inr,
+                equity_inr=base.equity_inr, peak_equity_inr=base.peak_equity_inr,
+                day_start_equity_inr=base.day_start_equity_inr, daily_pnl_pct=base.daily_pnl_pct,
+                drawdown_from_peak_pct=base.drawdown_from_peak_pct, gross_exposure_pct=base.gross_exposure_pct,
+                positions=(Position("TCS", 2, Decimal("100"), Decimal("100"), Decimal("200"), Decimal("0")),),
+            )
+
+    gate_close_dup = OrderGate(
+        broker=_OnePosBroker(), kill_switch_reader=ks.reader, kill_switch_trigger=ks.triggerer,
+        control_actor=ctrl, token_service=tokens, approval_signer=signer,
+        used_approvals=InMemoryUsedApprovalStore(), idempotency_store=_RejectClaimIdem(),
+        reconciliation=rec, audit_log=audit, clock=clk, limits=RiskLimits(),
+        known_symbols=frozenset({"TCS"}),
+    )
+    assert gate_close_dup.close_all_positions(owner, "CONFIRM CLOSE ALL") == []

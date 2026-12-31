@@ -555,9 +555,11 @@ def test_dated_cost_schedules_and_exact_decimal_math() -> None:
 
 def test_live_mode_guard_bootstrap_and_secret_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = load_config(PROJECT_ROOT)
-    # Paper mode boots cleanly with ephemeral dev keys
+    # Paper mode boots cleanly when allow_dev_self_sign=True is explicitly opted in
+    cfg_paper = cfg.model_copy(deep=True)
+    cfg_paper.firm.allow_dev_self_sign = True
     cp = build_control_plane(
-        cfg,
+        cfg_paper,
         clock=FixedClock(IST_MARKET_OPEN_UTC),
         known_symbols=frozenset({"RELIANCE"}),
         db_path=tmp_path / "cp.db",

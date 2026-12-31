@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import threading
-import time
-from datetime import UTC, datetime
 
+from trading_firm.adapters.clock import SystemClock
 from trading_firm.config import GovernanceConfig
 from trading_firm.domain.types import ActorRole, DomainEvent
 from trading_firm.ports.audit import AuditLogPort
+from trading_firm.ports.clock import ClockPort
 
 
 class BudgetExceededError(RuntimeError):
@@ -16,16 +16,23 @@ class BudgetExceededError(RuntimeError):
 
 
 class BudgetTracker:
-    def __init__(self, config: GovernanceConfig, audit_log: AuditLogPort) -> None:
+    def __init__(
+        self,
+        config: GovernanceConfig,
+        audit_log: AuditLogPort,
+        *,
+        clock: ClockPort | None = None,
+    ) -> None:
         self.config = config
         self.audit_log = audit_log
+        self._clock: ClockPort = clock or SystemClock()
         self._lock = threading.Lock()
-        self._day = datetime.now(UTC).date().isoformat()
+        self._day = self._clock.now_utc().date().isoformat()
         self._daily_spend_usd = 0.0
         self._daily_tokens = 0
 
     def _roll_day_if_needed(self) -> None:
-        today = datetime.now(UTC).date().isoformat()
+        today = self._clock.now_utc().date().isoformat()
         if today != self._day:
             self._day = today
             self._daily_spend_usd = 0.0
@@ -74,7 +81,7 @@ class BudgetTracker:
                 f"Role '{role}' exceeded max tokens ({total_tokens} > {self.config.max_tokens_per_agent})"
             )
         if started_at_monotonic is not None:
-            elapsed = time.monotonic() - started_at_monotonic
+            elapsed = self._clock.monotonic() - started_at_monotonic
             if elapsed > self.config.max_seconds_per_agent:
                 raise BudgetExceededError(
                     f"Role '{role}' exceeded time limit ({elapsed:.1f}s > {self.config.max_seconds_per_agent}s)"

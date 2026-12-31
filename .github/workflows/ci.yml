@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main", "feat/**", "fix/**"]
   pull_request:
     branches: ["main"]
 
@@ -18,13 +18,13 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Ruff lint
         run: ruff check src tests
-      - name: Mypy strict check (domain & ports)
-        run: mypy src/trading_firm/domain src/trading_firm/ports
+      - name: Mypy strict check (entire src/trading_firm)
+        run: mypy --strict src/trading_firm
       - name: Bandit security scan
         run: bandit -r src/trading_firm -ll -q
-      - name: Dependency audit (pip-audit)
-        run: pip-audit --strict || true
-      - name: Tests with coverage gates (100% OrderGate & risk_checks)
+      - name: Dependency audit (pip-audit, blocking)
+        run: pip-audit --skip-editable
+      - name: Tests with coverage gates (100% branch on safety-critical modules)
         run: |
-          pytest --cov=trading_firm.domain --cov=trading_firm.ports --cov=trading_firm.adapters --cov-report=term-missing
-          pytest --cov=trading_firm.domain.order_gate --cov=trading_firm.domain.risk_checks --cov-fail-under=100 tests/
+          pytest --cov=trading_firm.domain --cov=trading_firm.ports --cov=trading_firm.adapters --cov=trading_firm.bootstrap --cov-report=term-missing
+          pytest --cov=trading_firm.domain.order_gate --cov=trading_firm.domain.risk_checks --cov=trading_firm.domain.web_auth --cov=trading_firm.domain.calendar --cov=trading_firm.adapters.web_auth --cov-branch --cov-fail-under=100 tests/

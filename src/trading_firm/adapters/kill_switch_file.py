@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from trading_firm.domain.types import KillSwitchState
@@ -43,7 +43,7 @@ class FileKillSwitchStore:
                 "triggered_at": state.triggered_at.isoformat() if state.triggered_at else None,
                 "source": state.source,
                 "cancelled_pending_orders": state.cancelled_pending_orders,
-                "error_timestamps_mono": list(state.error_timestamps_mono),
+                "error_timestamps_utc": [ts.astimezone(UTC).isoformat() for ts in state.error_timestamps_utc],
                 "reset_at": state.reset_at.isoformat() if state.reset_at else None,
                 "reset_by": state.reset_by,
             },
@@ -90,6 +90,13 @@ class FileKillSwitchStore:
         if not isinstance(data, dict) or not isinstance(data.get("armed"), bool):
             raise ValueError("Invalid kill switch JSON schema")
 
+        raw_err_ts = data.get("error_timestamps_utc", [])
+        if not isinstance(raw_err_ts, list):
+            raise ValueError("error_timestamps_utc must be a list of ISO-8601 strings")
+        # Legacy 'error_timestamps_mono' floats are intentionally discarded because monotonic
+        # readings are meaningless across process restarts.
+        err_ts = tuple(datetime.fromisoformat(str(x)).astimezone(UTC) for x in raw_err_ts)
+
         return KillSwitchState(
             armed=data["armed"],
             reason=str(data.get("reason", "")),
@@ -97,7 +104,7 @@ class FileKillSwitchStore:
             triggered_at=datetime.fromisoformat(data["triggered_at"]) if data.get("triggered_at") else None,
             source=str(data.get("source", "normal")),
             cancelled_pending_orders=int(data.get("cancelled_pending_orders", 0)),
-            error_timestamps_mono=tuple(float(x) for x in data.get("error_timestamps_mono", [])),
+            error_timestamps_utc=err_ts,
             reset_at=datetime.fromisoformat(data["reset_at"]) if data.get("reset_at") else None,
             reset_by=data.get("reset_by"),
         )

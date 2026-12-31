@@ -57,6 +57,8 @@ def enforce_mode_safety(cfg: FirmConfig) -> None:
         raise LiveModeGuardError("Live mode blocked: enforce_market_hours must be true in live mode")
     if not cfg.risk_limits.require_owner_approval:
         raise LiveModeGuardError("Live mode blocked: require_owner_approval must be true in live mode")
+    if cfg.firm.allow_dev_self_sign:
+        raise LiveModeGuardError("Live mode blocked: firm.allow_dev_self_sign must be false in live mode")
     if not os.environ.get("TRADING_FIRM_OWNER_PUBLIC_KEY", "").strip():
         raise LiveModeGuardError(
             "Live mode blocked: TRADING_FIRM_OWNER_PUBLIC_KEY (Ed25519 public key) must be set"
@@ -125,9 +127,12 @@ def build_control_plane(
         else Ed25519SignatureVerifier.from_env()
     )
     if sig_verifier is None:
-        if not is_paper:
-            raise LiveModeGuardError("Live mode requires TRADING_FIRM_OWNER_PUBLIC_KEY")
-        # Paper-only ephemeral keypair so local demos/tests work without committing keys.
+        if not is_paper or not cfg.firm.allow_dev_self_sign:
+            raise LiveModeGuardError(
+                "Owner Ed25519 public key required: set TRADING_FIRM_OWNER_PUBLIC_KEY "
+                "(or set firm.allow_dev_self_sign=true explicitly in paper mode only)."
+            )
+        # Paper-only ephemeral keypair created ONLY when explicitly opted in (audited on every sign).
         owner_signer = Ed25519OwnerSigner.generate()
         sig_verifier = owner_signer.verifier()
     approval_verifier = ApprovalVerifier(

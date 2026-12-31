@@ -250,7 +250,7 @@ class KillSwitchState:
     triggered_at: datetime | None = None
     source: str = "normal"  # "manual_owner" | "ceo" | "dept_stop" | "auto_risk" | "fail_closed" | "normal"
     cancelled_pending_orders: int = 0
-    error_timestamps_mono: tuple[float, ...] = ()
+    error_timestamps_utc: tuple[datetime, ...] = ()
     reset_at: datetime | None = None
     reset_by: str | None = None
 

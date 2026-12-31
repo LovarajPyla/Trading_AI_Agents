@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from datetime import UTC, timedelta
 
 from trading_firm.domain.auth import ActorTokenService, AuthenticationError
 from trading_firm.domain.auto_trip import AUTO_TRIP_POLICIES
@@ -182,8 +183,8 @@ class KillSwitchService:
                 triggered_at=now,
                 source=source,
                 cancelled_pending_orders=cancelled,
-                error_timestamps_mono=(
-                    current.error_timestamps_mono if current.source != "fail_closed" else ()
+                error_timestamps_utc=(
+                    current.error_timestamps_utc if current.source != "fail_closed" else ()
                 ),
             )
             self._store.write(new_state)
@@ -206,17 +207,19 @@ class KillSwitchService:
         return new_state
 
     def record_execution_error(self, error_detail: str) -> KillSwitchState | None:
-        mono_now = self._clock.monotonic()
-        cutoff = mono_now - float(self._error_window_seconds)
+        now = self._clock.now_utc().astimezone(UTC)
+        cutoff = now - timedelta(seconds=self._error_window_seconds)
         with self._lock:
             state = self.get_state()
             if state.armed:
                 return state
-            recent = tuple(ts for ts in state.error_timestamps_mono if ts >= cutoff) + (mono_now,)
+            recent = tuple(
+                ts.astimezone(UTC) for ts in state.error_timestamps_utc if ts.astimezone(UTC) >= cutoff
+            ) + (now,)
             updated = KillSwitchState(
                 armed=False,
                 source=state.source,
-                error_timestamps_mono=recent,
+                error_timestamps_utc=recent,
             )
             self._store.write(updated)
             count = len(recent)
@@ -236,7 +239,6 @@ class KillSwitchService:
             )
         )
         if count >= self._error_threshold:
-            now = self._clock.now_utc()
             with self._lock:
                 cancelled = (
                     int(self._on_trigger_cancel_pending("consecutive_execution_errors"))
@@ -253,7 +255,7 @@ class KillSwitchService:
                     triggered_at=now,
                     source="auto_risk",
                     cancelled_pending_orders=cancelled,
-                    error_timestamps_mono=recent,
+                    error_timestamps_utc=recent,
                 )
                 self._store.write(tripped)
             self._audit.append(
@@ -276,9 +278,9 @@ class KillSwitchService:
     def clear_error_streak(self) -> None:
         with self._lock:
             state = self.get_state()
-            if state.armed or not state.error_timestamps_mono:
+            if state.armed or not state.error_timestamps_utc:
                 return
-            self._store.write(KillSwitchState(armed=False, source="normal", error_timestamps_mono=()))
+            self._store.write(KillSwitchState(armed=False, source="normal", error_timestamps_utc=()))
 
     def reset(self, owner: AuthenticatedActor, note: str) -> KillSwitchState:
         now = self._clock.now_utc()

@@ -1,0 +1,50 @@
+# Versioned NSE Cash Equity (NSE_EQ) trading calendar.
+# Verify exact exchange circulars before live deployment!
+#
+# Official sources referenced:
+# - 2026: NSE/CMTR/71775 (dated 2025-12-12)
+#   https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf
+# - 2027: NSE/CMTR/78111 (dated 2026-12-22)
+#   https://nsearchives.nseindia.com/content/circulars/CMTR78111.pdf
+# Retrieved: 2026-12-31
+
+market_id: "NSE_EQ"
+timezone: "Asia/Kolkata"
+regular_open: "09:15"
+regular_close: "15:30"
+coverage_start: "2026-01-01"
+coverage_end: "2027-12-31"
+verify_before_live: true
+source_note: "NSE/CMTR/71775 (2026) and NSE/CMTR/78111 (2027); retrieved 2026-12-31"
+
+holidays:
+  # 2026 weekday trading holidays (NSE/CMTR/71775)
+  - "2026-01-26"  # Republic Day
+  - "2026-03-03"  # Holi
+  - "2026-03-26"  # Shri Ram Navami
+  - "2026-03-31"  # Shri Mahavir Jayanti
+  - "2026-04-03"  # Good Friday
+  - "2026-04-14"  # Dr. Baba Saheb Ambedkar Jayanti
+  - "2026-05-01"  # Maharashtra Day
+  - "2026-05-28"  # Bakri Id
+  - "2026-06-26"  # Muharram
+  - "2026-09-14"  # Ganesh Chaturthi
+  - "2026-10-02"  # Mahatma Gandhi Jayanti
+  - "2026-10-20"  # Dussehra
+  - "2026-11-10"  # Diwali-Balipratipada
+  - "2026-11-24"  # Prakash Gurpurb Sri Guru Nanak Dev
+  - "2026-12-25"  # Christmas
+  # 2027 weekday trading holidays (NSE/CMTR/78111)
+  - "2027-01-26"  # Republic Day
+  - "2027-03-10"  # Id-Ul-Fitr (Ramadan Eid)
+  - "2027-03-22"  # Holi
+  - "2027-03-26"  # Good Friday
+  - "2027-04-14"  # Dr. Baba Saheb Ambedkar Jayanti
+  - "2027-04-15"  # Shri Ram Navami
+  - "2027-04-19"  # Shri Mahavir Jayanti
+  - "2027-05-17"  # Bakri Id
+  - "2027-06-16"  # Muharram
+  - "2027-10-29"  # Diwali Laxmi Pujan (regular session closed; Muhurat timings TBD)
+
+# Early-close / special shortened sessions (local HH:MM).
+early_closes: {}

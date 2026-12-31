@@ -223,15 +223,60 @@ def audit(
     console.print(table)
 
 
+auth_app = typer.Typer(
+    name="auth",
+    help="Provision fail-closed Owner web authentication credentials (argon2id + TOTP)",
+    no_args_is_help=True,
+)
+app.add_typer(auth_app, name="auth")
+
+
+@auth_app.command("init-owner")
+def init_owner(
+    username: str = typer.Option("owner", help="Owner username for dashboard login"),
+) -> None:
+    """Interactively generate argon2id password hash and TOTP secret (never saves plaintext password)."""
+    import pyotp
+
+    from trading_firm.adapters.web_auth import Argon2PasswordHasher
+    from trading_firm.domain.web_auth import validate_password_policy
+
+    password = typer.prompt("Owner password (min 12 chars)", hide_input=True, confirmation_prompt=True)
+    validate_password_policy(password)
+    pw_hash = Argon2PasswordHasher().hash_password(password)
+    totp_secret = pyotp.random_base32()
+    uri = pyotp.TOTP(totp_secret).provisioning_uri(name=username, issuer_name="AI Trading Firm")
+
+    console.print("[bold green]Owner credentials generated.[/bold green] Store these in your environment or secrets manager (NOT in git):")
+    console.print(f"export TRADING_FIRM_OWNER_USERNAME='{username}'")
+    console.print(f"export TRADING_FIRM_OWNER_PASSWORD_HASH='{pw_hash}'")
+    console.print(f"export TRADING_FIRM_OWNER_TOTP_SECRET='{totp_secret}'")
+    console.print(f"\n[cyan]Authenticator provisioning URI:[/cyan]\n{uri}")
+
+
 @app.command()
 def serve(
-    host: str = typer.Option("127.0.0.1", help="Bind host"),
+    host: str = typer.Option("127.0.0.1", help="Bind host (non-loopback refused without explicit opt-in)"),
     port: int = typer.Option(8000, help="Bind port"),
+    root: RootOpt = None,
 ) -> None:
-    """Start the FastAPI server and live Web Dashboard."""
+    """Start the FastAPI server and Web Dashboard with fail-closed Owner authentication."""
     import uvicorn
 
-    uvicorn.run("trading_firm.web.app:app", host=host, port=port, reload=False)
+    from trading_firm.adapters.web_auth import build_web_auth_from_env
+    from trading_firm.domain.web_auth import validate_bind_host
+    from trading_firm.web.app import create_app
+
+    cfg = load_config(root)
+    auth_service = build_web_auth_from_env(db_path=cfg.db_file)
+    validate_bind_host(
+        host,
+        allow_public_bind=auth_service.config.allow_public_bind,
+        cookie_secure=auth_service.config.cookie_secure,
+    )
+    firm = TradingFirm(cfg)
+    application = create_app(firm, auth_service=auth_service)
+    uvicorn.run(application, host=host, port=port, reload=False)
 
 
 if __name__ == "__main__":

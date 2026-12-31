@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and dev tools
+        run: pip install -e ".[dev]"
+      - name: Ruff lint
+        run: ruff check src tests
+      - name: Mypy strict check (domain & ports)
+        run: mypy src/trading_firm/domain src/trading_firm/ports
+      - name: Bandit security scan
+        run: bandit -r src/trading_firm -ll -q
+      - name: Dependency audit (pip-audit)
+        run: pip-audit --strict || true
+      - name: Tests with coverage gates (100% OrderGate & risk_checks)
+        run: |
+          pytest --cov=trading_firm.domain --cov=trading_firm.ports --cov=trading_firm.adapters --cov-report=term-missing
+          pytest --cov=trading_firm.domain.order_gate --cov=trading_firm.domain.risk_checks --cov-fail-under=100 tests/

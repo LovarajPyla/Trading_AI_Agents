@@ -65,7 +65,7 @@ class TradingFirm:
         # Broker is private inside OrderGate — NEVER passed to CEO or department agents!
         _paper_broker = PaperBroker(
             self.config.db_file,
-            initial_capital_inr=self.config.firm.initial_capital_inr,
+            initial_capital_inr=float(self.config.firm.initial_capital_inr),
             cost_config=self.config.costs,
         )
         self.order_gate = OrderGate(
@@ -204,8 +204,8 @@ class TradingFirm:
             benchmark,
             self.config.strategy,
             self.config.costs,
-            initial_capital_inr=self.config.firm.initial_capital_inr,
-            max_position_pct=self.config.risk_limits.max_position_pct,
+            initial_capital_inr=float(self.config.firm.initial_capital_inr),
+            max_position_pct=float(self.config.risk_limits.max_position_pct),
             veto_symbols=veto_symbols,
         )
         self.last_backtest = report
@@ -454,7 +454,7 @@ class TradingFirm:
                 px = latest_prices.get(sym, 0.0)
                 if px <= 0:
                     continue
-                target_val = equity * min(w, self.config.risk_limits.max_position_pct / 100.0)
+                target_val = equity * min(w, float(self.config.risk_limits.max_position_pct) / 100.0)
                 target_shares = int(math.floor(target_val / px))
                 delta = target_shares - held_qty.get(sym, 0)
                 if delta <= 0:
@@ -665,7 +665,7 @@ class TradingFirm:
             "kill_switch": self.kill_switch.get_state().model_dump(mode="json"),
             "portfolio": portfolio.model_dump(mode="json"),
             "budgets": self.budgets.snapshot(),
-            "risk_limits": self.config.risk_limits.model_dump(),
+            "risk_limits": self.config.risk_limits.model_dump(mode="json"),
             "strategy": self.config.strategy.model_dump(),
             "models": self.config.models.model_dump(),
             "pending_approvals_count": len(self.approvals.list_items(status="PENDING")),

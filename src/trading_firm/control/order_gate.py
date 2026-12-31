@@ -150,10 +150,10 @@ class OrderGate:
         # 7. Price sanity check (limit price vs last price)
         if order.last_price > 0:
             dev_pct = abs(order.limit_price - order.last_price) / order.last_price * 100.0
-            checks["price_sanity"] = dev_pct <= self.limits.max_price_deviation_pct
+            checks["price_sanity"] = dev_pct <= float(self.limits.max_price_deviation_pct)
             if not checks["price_sanity"]:
                 reasons.append(
-                    f"Price deviation {dev_pct:.2f}% exceeds limit {self.limits.max_price_deviation_pct:.2f}%"
+                    f"Price deviation {dev_pct:.2f}% exceeds limit {float(self.limits.max_price_deviation_pct):.2f}%"
                 )
         else:
             checks["price_sanity"] = False
@@ -187,11 +187,11 @@ class OrderGate:
         notional = order.quantity * order.limit_price
 
         # Drawdown halt (10% below peak)
-        checks["drawdown_ok"] = snap.drawdown_from_peak_pct < self.limits.max_peak_drawdown_pct
+        checks["drawdown_ok"] = snap.drawdown_from_peak_pct < float(self.limits.max_peak_drawdown_pct)
         if not checks["drawdown_ok"]:
             msg = (
                 f"Peak drawdown {snap.drawdown_from_peak_pct:.2f}% >= "
-                f"{self.limits.max_peak_drawdown_pct:.2f}% halt threshold"
+                f"{float(self.limits.max_peak_drawdown_pct):.2f}% halt threshold"
             )
             reasons.append(msg)
             if auto_trip_on_breach:
@@ -199,11 +199,11 @@ class OrderGate:
 
         # Daily loss cap blocks NEW BUYS (allows risk-reducing sells)
         if order.side == OrderSide.BUY:
-            checks["daily_loss_ok"] = snap.daily_pnl_pct > -self.limits.max_daily_loss_pct
+            checks["daily_loss_ok"] = snap.daily_pnl_pct > -float(self.limits.max_daily_loss_pct)
             if not checks["daily_loss_ok"]:
                 msg = (
                     f"Daily PnL {snap.daily_pnl_pct:.2f}% breached -"
-                    f"{self.limits.max_daily_loss_pct:.2f}% buy halt"
+                    f"{float(self.limits.max_daily_loss_pct):.2f}% buy halt"
                 )
                 reasons.append(msg)
                 if auto_trip_on_breach:
@@ -213,10 +213,10 @@ class OrderGate:
             existing_pos = next((p for p in snap.positions if p.symbol == order.symbol), None)
             new_pos_value = (existing_pos.market_value if existing_pos else 0.0) + notional
             new_pos_pct = (new_pos_value / equity) * 100.0
-            checks["position_cap_ok"] = new_pos_pct <= self.limits.max_position_pct + 1e-6
+            checks["position_cap_ok"] = new_pos_pct <= float(self.limits.max_position_pct) + 1e-6
             if not checks["position_cap_ok"]:
                 reasons.append(
-                    f"Position {order.symbol} would be {new_pos_pct:.2f}% > {self.limits.max_position_pct:.2f}% cap"
+                    f"Position {order.symbol} would be {new_pos_pct:.2f}% > {float(self.limits.max_position_pct):.2f}% cap"
                 )
 
             # No leverage / sufficient cash
@@ -233,10 +233,10 @@ class OrderGate:
             else:
                 # Default conservative 5% stop assumption when no explicit stop is supplied
                 trade_risk_pct = (notional * 0.05 / equity) * 100.0
-            checks["risk_per_trade_ok"] = trade_risk_pct <= self.limits.max_risk_per_trade_pct + 1e-6
+            checks["risk_per_trade_ok"] = trade_risk_pct <= float(self.limits.max_risk_per_trade_pct) + 1e-6
             if not checks["risk_per_trade_ok"]:
                 reasons.append(
-                    f"Risk per trade {trade_risk_pct:.2f}% exceeds {self.limits.max_risk_per_trade_pct:.2f}% cap"
+                    f"Risk per trade {trade_risk_pct:.2f}% exceeds {float(self.limits.max_risk_per_trade_pct):.2f}% cap"
                 )
         else:
             # Sells must not short sell in V1 cash equities

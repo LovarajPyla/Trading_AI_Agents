@@ -2,59 +2,100 @@ firm:
   name: "AI Trading Firm (V1 Paper)"
   market: "NSE_CASH"
   universe: "NIFTY_100_PIT"
-  mode: "paper"  # Only "paper" is enabled in V1
-  initial_capital_inr: 1000000.0
+  mode: "paper"                      # Paper default; live requires explicit live_acknowledged + env confirmation
+  live_acknowledged: false
+  initial_capital_inr: "1000000.00"
   db_path: "data/trading_firm.db"
   kill_switch_file: "data/kill_switch.state"
+  audit_anchor_file: "data/audit_anchors.jsonl"
   specs_dir: "specs"
   timezone: "Asia/Kolkata"
 
-# Deterministic Risk Gate — enforced in plain Python code (PDF Part 4)
+# Deterministic Risk Gate — parsed as exact Decimal (PDF Part 4 + Phase 1 hardening)
 risk_limits:
-  max_risk_per_trade_pct: 0.5        # At most 0.5% of capital at risk per trade
-  max_position_pct: 10.0             # Any single stock <= 10% of equity
-  max_daily_loss_pct: 2.0            # Stop new buying after 2% daily loss
-  max_peak_drawdown_pct: 10.0        # Halt & escalate at 10% below equity peak
-  allow_fno: false                   # No futures or options in V1
-  allow_leverage: false              # Cash equities only (<= 100% invested)
-  max_orders_per_second: 5           # Well under NSE/Zerodha 10 OPS guideline
+  max_risk_per_trade_pct: "0.5"        # At most 0.5% of capital at risk per trade
+  max_position_pct: "10.0"             # Any single stock <= 10% of equity
+  max_order_value_inr: "200000.00"     # Hard single-order notional cap (INR)
+  max_daily_loss_pct: "2.0"            # Stop new buying after 2% daily loss
+  max_peak_drawdown_pct: "10.0"        # Halt & trip kill switch at 10% below equity peak
+  allow_fno: false                     # No futures or options in V1
+  allow_leverage: false                # Cash equities only (<= 100% invested)
+  max_orders_per_second: 5             # Under NSE/Zerodha 10 OPS guideline
   max_orders_per_day: 25
-  max_data_age_seconds: 86400        # Reject stale market data (> 1 day for EOD)
-  max_price_deviation_pct: 5.0       # Reject limit prices far from last trade
-  auto_trip_on_error_count: 3        # Trip kill switch after repeated execution errors
-  require_owner_approval: true       # Every order requires explicit Owner approval
+  max_data_age_seconds: 86400          # Reject stale market data (> 1 day for EOD)
+  max_price_deviation_pct: "5.0"       # Reject limit prices far from last trade
+  default_price_band_pct: "20.0"       # Fallback circuit band +/-20% from reference close
+  enforce_market_hours: false          # Set true in live mode (always forced true in live)
+  market_open_ist: "09:15"
+  market_close_ist: "15:30"
+  holidays:
+    - "2026-01-26"
+    - "2026-08-15"
+    - "2026-10-02"
+  max_reconcile_age_seconds: 3600      # Mandatory pre-trade broker reconciliation freshness
+  auto_trip_on_error_count: 3          # Trip kill switch after N errors inside window
+  auto_trip_error_window_seconds: 300  # Rolling 5-minute window
+  require_owner_approval: true         # Signed single-use ApprovedOrder required
 
 # Default Strategy & Regime Engine parameters (PDF Part 5)
 strategy:
   name: "nifty100_momentum_ewma"
-  lookback_days: 252                 # 12 months
-  min_lookback_days: 126             # 6 months minimum history
-  skip_recent_days: 21               # Skip latest month (short-term reversal)
-  top_n_holdings: 12                 # Hold 10 to 15 stocks
+  lookback_days: 252
+  min_lookback_days: 126
+  skip_recent_days: 21
+  top_n_holdings: 12
   rebalance_frequency: "monthly"
-  ewma_vol_target_pct: 12.0          # EWMA volatility target of 12% annualized
+  ewma_vol_target_pct: 12.0
   ewma_lambda: 0.94
-  max_gross_exposure_pct: 100.0      # Never above 100% invested
-  no_trade_band_pct: 15.0            # 10 to 20% no-trade band to curb turnover
-  holdout_split_ratio: 0.25          # Reserve final 25% as single-use unseen test set
-  enable_ai_veto: true               # Sentiment can ONLY block a buy, never add/upsize
+  max_gross_exposure_pct: 100.0
+  no_trade_band_pct: 15.0
+  holdout_split_ratio: 0.25
+  enable_ai_veto: true
 
-# Indian Cash Equity Cost Model (realistic delivery defaults)
+# Legacy default summary values (used by research/backtest YAML readers alongside cost_schedules)
 costs:
-  brokerage_pct: 0.0                 # Zero delivery brokerage (discount broker style)
+  brokerage_pct: 0.0
   brokerage_flat_inr: 0.0
-  stt_delivery_pct: 0.1              # 0.1% STT on buy & sell for delivery
-  exchange_txn_pct: 0.00325          # NSE cash txn charge
-  sebi_turnover_pct: 0.0001          # Rs 10 per crore
-  stamp_duty_buy_pct: 0.015          # Buy-side stamp duty (delivery)
-  gst_pct: 18.0                      # GST on brokerage + exchange + SEBI charges
-  slippage_bps: 10.0                 # 10 bps per side assumption
+  stt_delivery_pct: 0.1
+  exchange_txn_pct: 0.00325
+  sebi_turnover_pct: 0.0001
+  stamp_duty_buy_pct: 0.015
+  gst_pct: 18.0
+  slippage_bps: 10.0
+
+# Dated Indian Cash Equity Delivery Cost Schedules (exact Decimal strings, non-overlapping)
+# NOTE: Verify exact exchange/SEBI statutory circulars before live deployment.
+cost_schedules:
+  - name: "nse_delivery_2020_2024q3"
+    effective_from: "2020-07-01"
+    effective_to: "2024-09-30"
+    brokerage_pct: "0.0"
+    brokerage_flat_inr: "0.00"
+    stt_delivery_buy_pct: "0.1"
+    stt_delivery_sell_pct: "0.1"
+    exchange_txn_pct: "0.00325"
+    sebi_turnover_pct: "0.0001"
+    stamp_duty_buy_pct: "0.015"
+    gst_pct: "18.0"
+    slippage_bps: "10.0"
+  - name: "nse_delivery_2024q4_onward"
+    effective_from: "2024-10-01"
+    effective_to: null
+    brokerage_pct: "0.0"
+    brokerage_flat_inr: "0.00"
+    stt_delivery_buy_pct: "0.1"
+    stt_delivery_sell_pct: "0.1"
+    exchange_txn_pct: "0.00297"
+    sebi_turnover_pct: "0.0001"
+    stamp_duty_buy_pct: "0.015"
+    gst_pct: "18.0"
+    slippage_bps: "10.0"
 
 # Agent & Pipeline Governance (PDF Part 2 & Part 4)
 governance:
-  max_rework_rounds: 2               # Escalate to Owner after 2 failed rework rounds
+  max_rework_rounds: 2
   max_steps_per_agent: 8
   max_seconds_per_agent: 60
   max_tokens_per_agent: 8000
   daily_llm_spend_cap_usd: 5.0
-  approval_timeout_hours: 24         # No answer means REJECT
+  approval_timeout_hours: 24

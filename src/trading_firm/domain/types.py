@@ -193,6 +193,13 @@ class ApprovedOrder:
     approved_at: datetime
     expires_at: datetime
     owner_signature: str
+    mode: str = "paper"
+    account: str = "paper_default"
+    valid_from: datetime | None = None
+
+    @property
+    def effective_valid_from(self) -> datetime:
+        return self.valid_from if self.valid_from is not None else self.approved_at
 
 
 @dataclass(frozen=True)

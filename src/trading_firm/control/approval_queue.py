@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from trading_firm.adapters.clock import SystemClock
 from trading_firm.domain.types import ActorRole, DomainEvent
 from trading_firm.models.permissions import PermissionAction, require_permission
 from trading_firm.models.schemas import (
@@ -20,14 +21,23 @@ from trading_firm.models.schemas import (
     SourceCitation,
 )
 from trading_firm.ports.audit import AuditLogPort
+from trading_firm.ports.clock import ClockPort
 
 
 class ApprovalQueue:
-    def __init__(self, db_path: Path, audit_log: AuditLogPort, timeout_hours: int = 24) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        audit_log: AuditLogPort,
+        timeout_hours: int = 24,
+        *,
+        clock: ClockPort | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.audit_log = audit_log
         self.timeout_hours = timeout_hours
+        self._clock: ClockPort = clock or SystemClock()
         self._lock = threading.Lock()
         self._init_schema()
 
@@ -81,7 +91,7 @@ class ApprovalQueue:
         )
 
     def expire_stale(self) -> int:
-        now = datetime.now(UTC)
+        now = self._clock.now_utc()
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT approval_id, expires_at FROM approvals WHERE status = 'PENDING'"
@@ -125,7 +135,7 @@ class ApprovalQueue:
         run_id: str | None = None,
         timeout_hours: int | None = None,
     ) -> ApprovalItem:
-        now = datetime.now(UTC)
+        now = self._clock.now_utc()
         expires = now + timedelta(hours=timeout_hours or self.timeout_hours)
         item = ApprovalItem(
             kind=kind,
@@ -232,7 +242,7 @@ class ApprovalQueue:
             raise ValueError(f"Approval item '{approval_id}' is already {item.status}")
 
         new_status = "APPROVED" if approve else "REJECTED"
-        now = datetime.now(UTC)
+        now = self._clock.now_utc()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -289,7 +299,7 @@ class ApprovalQueue:
         return updated
 
     def cancel_all_pending(self, reason: str = "Kill switch triggered") -> int:
-        now = datetime.now(UTC)
+        now = self._clock.now_utc()
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """

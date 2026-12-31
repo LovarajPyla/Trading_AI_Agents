@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from trading_firm.domain.types import OrderSide as OrderSide  # single canonical enum (B7)
+
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
@@ -53,11 +55,6 @@ class GateStatus(StrEnum):
     ESCALATED = "ESCALATED"
     BLOCKED_KILL_SWITCH = "BLOCKED_KILL_SWITCH"
     BLOCKED_BUDGET = "BLOCKED_BUDGET"
-
-
-class OrderSide(StrEnum):
-    BUY = "BUY"
-    SELL = "SELL"
 
 
 class InstrumentType(StrEnum):

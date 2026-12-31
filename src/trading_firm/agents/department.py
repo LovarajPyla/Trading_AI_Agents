@@ -11,10 +11,10 @@ Enforces:
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from typing import Any
 
+from trading_firm.adapters.clock import SystemClock
 from trading_firm.agents.spec_loader import SpecCatalog
 from trading_firm.config import FirmConfig
 from trading_firm.control.budgets import BudgetExceededError, BudgetTracker
@@ -30,6 +30,7 @@ from trading_firm.models.schemas import (
     RoleStepResult,
 )
 from trading_firm.ports.audit import AuditLogPort
+from trading_firm.ports.clock import ClockPort
 from trading_firm.ports.kill_switch import KillSwitchReader
 
 # Developer callback produces a concrete deliverable dict (using data/backtester/order builder)
@@ -57,12 +58,14 @@ class DepartmentRunner:
         kill_switch: KillSwitchReader,
         budgets: BudgetTracker,
         audit_log: AuditLogPort,
+        clock: ClockPort | None = None,
     ) -> None:
         self.config = config
         self.specs = specs
         self.kill_switch = kill_switch
         self.budgets = budgets
         self.audit_log = audit_log
+        self._clock: ClockPort = clock or SystemClock()
 
     def _call_role(
         self,
@@ -93,14 +96,14 @@ class DepartmentRunner:
             if part
         )
         client = build_llm_client(role_cfg)
-        t0 = time.monotonic()
+        t0 = self._clock.monotonic()
         resp = client.generate(
             role=role.value,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             context={**context, "department": dept.value, "round_num": round_num},
         )
-        duration_ms = int((time.monotonic() - t0) * 1000)
+        duration_ms = int((self._clock.monotonic() - t0) * 1000)
 
         self.budgets.record_usage(
             role=f"{dept.value}.{role.value}",

@@ -32,10 +32,12 @@ class FirmSection(BaseModel):
     universe: str = "NIFTY_100_PIT"
     mode: Literal["paper", "live"] = "paper"
     live_acknowledged: bool = False
+    allow_dev_self_sign: bool = False
     initial_capital_inr: str = "1000000.00"
     db_path: str = "data/trading_firm.db"
     kill_switch_file: str = "data/kill_switch.state"
     audit_anchor_file: str = "data/audit_anchors.jsonl"
+    calendar_file: str = "config/calendars/nse_eq.yaml"
     specs_dir: str = "specs"
     timezone: str = "Asia/Kolkata"
 
@@ -174,6 +176,10 @@ class FirmConfig(BaseModel):
     @property
     def specs_path(self) -> Path:
         return self.resolve_path(self.firm.specs_dir)
+
+    @property
+    def calendar_path(self) -> Path:
+        return self.resolve_path(self.firm.calendar_file)
 
     def to_decimal_capital(self) -> Decimal:
         return Decimal(str(self.firm.initial_capital_inr))

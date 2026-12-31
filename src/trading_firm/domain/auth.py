@@ -7,6 +7,7 @@ import hmac
 import json
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from trading_firm.domain.types import (
     ActorIdentity,
@@ -16,6 +17,9 @@ from trading_firm.domain.types import (
     OrderRequest,
     PermissionAction,
 )
+
+if TYPE_CHECKING:
+    from trading_firm.ports.signing import SignatureVerifierPort
 
 # Exact PDF Part 2 matrix across Owner > CEO > all 6 departments
 PERMISSION_MATRIX: dict[PermissionAction, frozenset[ActorRole]] = {
@@ -196,23 +200,97 @@ def _approval_signing_payload(
     *,
     approval_id: str,
     order_digest: str,
+    mode: str,
+    account: str,
     approved_by: str,
     approved_at: datetime,
+    valid_from: datetime,
     expires_at: datetime,
 ) -> str:
     return _canonical_json(
         {
+            "account": account,
             "approval_id": approval_id,
             "approved_at": approved_at.isoformat(),
             "approved_by": approved_by,
             "expires_at": expires_at.isoformat(),
+            "mode": mode,
             "order_digest": order_digest,
+            "valid_from": valid_from.isoformat(),
         }
     )
 
 
+def approval_signing_bytes(
+    *,
+    approval_id: str,
+    order_digest: str,
+    mode: str,
+    account: str,
+    approved_by: str,
+    approved_at: datetime,
+    valid_from: datetime,
+    expires_at: datetime,
+) -> bytes:
+    """Canonical UTF-8 bytes signed by the Owner's Ed25519 private key."""
+    return _approval_signing_payload(
+        approval_id=approval_id,
+        order_digest=order_digest,
+        mode=mode,
+        account=account,
+        approved_by=approved_by,
+        approved_at=approved_at,
+        valid_from=valid_from,
+        expires_at=expires_at,
+    ).encode("utf-8")
+
+
+class ApprovalVerifier:
+    """Public-key-only verifier for Owner-signed ApprovedOrder objects (used by OrderGate)."""
+
+    def __init__(
+        self,
+        verifier: SignatureVerifierPort,
+        *,
+        expected_mode: str = "paper",
+        expected_account: str = "paper_default",
+    ) -> None:
+        self._verifier = verifier
+        self.expected_mode = expected_mode
+        self.expected_account = expected_account
+
+    def verify(self, approved: ApprovedOrder, now: datetime) -> tuple[bool, str]:
+        actual_digest = compute_order_digest(approved.order)
+        if not hmac.compare_digest(approved.order_digest, actual_digest):
+            return False, "ApprovedOrder digest does not match order fields (tampered order)"
+        if approved.mode != self.expected_mode:
+            return False, f"ApprovedOrder mode '{approved.mode}' != expected '{self.expected_mode}'"
+        if approved.account != self.expected_account:
+            return False, f"ApprovedOrder account '{approved.account}' != expected '{self.expected_account}'"
+        valid_from = approved.effective_valid_from
+        msg = approval_signing_bytes(
+            approval_id=approved.approval_id,
+            order_digest=approved.order_digest,
+            mode=approved.mode,
+            account=approved.account,
+            approved_by=approved.approved_by,
+            approved_at=approved.approved_at,
+            valid_from=valid_from,
+            expires_at=approved.expires_at,
+        )
+        if not self._verifier.verify(msg, approved.owner_signature):
+            return False, "ApprovedOrder Ed25519 owner signature verification failed"
+        if approved.approved_at > now:
+            return False, "ApprovedOrder approved_at is in the future"
+        if valid_from > now:
+            return False, f"ApprovedOrder '{approved.approval_id}' is not yet valid"
+        if now >= approved.expires_at:
+            return False, f"ApprovedOrder '{approved.approval_id}' has expired"
+        return True, ""
+
+
 class ApprovalSigner:
-    """Signs and verifies single-use, expiring ApprovedOrder objects using the Owner approval key."""
+    """Legacy HMAC helper kept only for unit tests/non-gate utilities; OrderGate uses Ed25519 ApprovalVerifier."""
 
     def __init__(self, owner_approval_key: bytes) -> None:
         if not owner_approval_key:
@@ -227,19 +305,26 @@ class ApprovalSigner:
         owner_id: str,
         approved_at: datetime,
         expires_at: datetime,
+        mode: str = "paper",
+        account: str = "paper_default",
+        valid_from: datetime | None = None,
     ) -> ApprovedOrder:
         if not approval_id or not owner_id:
             raise ValueError("approval_id and owner_id must be non-empty")
-        if expires_at <= approved_at:
-            raise ValueError("expires_at must be after approved_at")
+        eff_from = valid_from if valid_from is not None else approved_at
+        if expires_at <= eff_from:
+            raise ValueError("expires_at must be after valid_from")
         digest = compute_order_digest(order)
         sig = _hmac_hex(
             self._key,
             _approval_signing_payload(
                 approval_id=approval_id,
                 order_digest=digest,
+                mode=mode,
+                account=account,
                 approved_by=owner_id,
                 approved_at=approved_at,
+                valid_from=eff_from,
                 expires_at=expires_at,
             ),
         )
@@ -251,19 +336,26 @@ class ApprovalSigner:
             approved_at=approved_at,
             expires_at=expires_at,
             owner_signature=sig,
+            mode=mode,
+            account=account,
+            valid_from=eff_from,
         )
 
     def verify(self, approved: ApprovedOrder, now: datetime) -> tuple[bool, str]:
         actual_digest = compute_order_digest(approved.order)
         if not hmac.compare_digest(approved.order_digest, actual_digest):
             return False, "ApprovedOrder digest does not match order fields (tampered order)"
+        eff_from = approved.effective_valid_from
         expected_sig = _hmac_hex(
             self._key,
             _approval_signing_payload(
                 approval_id=approved.approval_id,
                 order_digest=approved.order_digest,
+                mode=approved.mode,
+                account=approved.account,
                 approved_by=approved.approved_by,
                 approved_at=approved.approved_at,
+                valid_from=eff_from,
                 expires_at=approved.expires_at,
             ),
         )
@@ -271,6 +363,8 @@ class ApprovalSigner:
             return False, "ApprovedOrder owner signature verification failed"
         if approved.approved_at > now:
             return False, "ApprovedOrder approved_at is in the future"
+        if eff_from > now:
+            return False, f"ApprovedOrder '{approved.approval_id}' is not yet valid"
         if now >= approved.expires_at:
             return False, f"ApprovedOrder '{approved.approval_id}' has expired"
         return True, ""

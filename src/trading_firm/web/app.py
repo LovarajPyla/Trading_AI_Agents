@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from trading_firm.agents.control_view import audit_entry_to_dict
 from trading_firm.agents.firm import TradingFirm
 from trading_firm.config import load_config
 from trading_firm.domain.web_auth import (
@@ -83,6 +84,7 @@ class CloseAllRequest(BaseModel):
 class ApprovalDecisionRequest(BaseModel):
     approve: bool
     note: str = ""
+    signed_approval: dict[str, Any] | None = None
 
 
 def _session_payload(session: Session, auth_service: WebAuthService) -> dict[str, Any]:
@@ -275,12 +277,17 @@ def create_app(
         limit: int = Query(default=120, ge=1, le=200),
         severity: str | None = None,
     ) -> dict[str, Any]:
-        events = instance.audit_log.list_events(limit=limit)
+        events = [audit_entry_to_dict(e) for e in instance.audit_log.list_events(limit=limit)]
         if severity:
             events = [e for e in events if e["severity"] == severity.upper()]
-        ok, count, detail = instance.audit_log.verify_integrity()
+        integrity = instance.audit_log.verify_integrity()
         return {
-            "integrity": {"ok": ok, "count": count, "detail": detail},
+            "integrity": {
+                "ok": integrity.ok,
+                "count": integrity.entry_count,
+                "anchored_seq": integrity.anchored_seq,
+                "detail": integrity.detail,
+            },
             "events": events,
         }
 
@@ -309,12 +316,17 @@ def create_app(
     def decide_approval(approval_id: str, req: ApprovalDecisionRequest) -> dict[str, Any]:
         try:
             updated = instance.owner_decide_approval(
-                approval_id, approve=req.approve, note=req.note
+                approval_id,
+                approve=req.approve,
+                note=req.note,
+                signed_approval=req.signed_approval,
             )
             return updated.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, PermissionError) as exc:
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.post("/api/kill-switch/trigger", dependencies=[Depends(require_csrf)])

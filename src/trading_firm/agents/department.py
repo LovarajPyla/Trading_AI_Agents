@@ -17,19 +17,20 @@ from typing import Any
 
 from trading_firm.agents.spec_loader import SpecCatalog
 from trading_firm.config import FirmConfig
-from trading_firm.control.audit_log import AuditLog
 from trading_firm.control.budgets import BudgetExceededError, BudgetTracker
-from trading_firm.control.kill_switch import KillSwitch, KillSwitchTrippedError
 from trading_firm.data.citations import SourceRegistry
+from trading_firm.domain.kill_switch import KillSwitchTrippedError
+from trading_firm.domain.types import ActorRole, DomainEvent
 from trading_firm.llm.providers import build_llm_client
 from trading_firm.models.schemas import (
-    ActorType,
     DepartmentName,
     DepartmentRunResult,
     GateStatus,
     RoleName,
     RoleStepResult,
 )
+from trading_firm.ports.audit import AuditLogPort
+from trading_firm.ports.kill_switch import KillSwitchReader
 
 # Developer callback produces a concrete deliverable dict (using data/backtester/order builder)
 DeveloperFn = Callable[[int, str, dict[str, Any]], dict[str, Any]]
@@ -39,11 +40,11 @@ TesterFn = Callable[[dict[str, Any], int], tuple[bool, list[dict[str, Any]], lis
 ChecklistFn = Callable[[dict[str, Any], bool, list[dict[str, Any]]], dict[str, bool]]
 
 
-def _dept_actor(dept: DepartmentName) -> ActorType:
+def _dept_actor(dept: DepartmentName) -> ActorRole:
     return {
-        DepartmentName.RESEARCH: ActorType.RESEARCH_DEPT,
-        DepartmentName.BACKTEST: ActorType.BACKTEST_DEPT,
-        DepartmentName.EXECUTION: ActorType.EXECUTION_DEPT,
+        DepartmentName.RESEARCH: ActorRole.RESEARCH_DEPT,
+        DepartmentName.BACKTEST: ActorRole.BACKTEST_DEPT,
+        DepartmentName.EXECUTION: ActorRole.EXECUTION_DEPT,
     }[dept]
 
 
@@ -53,9 +54,9 @@ class DepartmentRunner:
         *,
         config: FirmConfig,
         specs: SpecCatalog,
-        kill_switch: KillSwitch,
+        kill_switch: KillSwitchReader,
         budgets: BudgetTracker,
-        audit_log: AuditLog,
+        audit_log: AuditLogPort,
     ) -> None:
         self.config = config
         self.specs = specs
@@ -127,22 +128,28 @@ class DepartmentRunner:
             cost_usd=resp.cost_usd,
             duration_ms=duration_ms,
         )
+        role_actor = _dept_actor(dept)
         self.audit_log.append(
-            _dept_actor(dept),
-            "role_step_completed",
-            {
-                "department": dept.value,
-                "role": role.value,
-                "round": round_num,
-                "model": resp.model,
-                "provider": resp.provider,
-                "status": deterministic_status.value,
-                "tokens": resp.tokens_in + resp.tokens_out,
-                "cost_usd": resp.cost_usd,
-                "summary": resp.text[:300],
-            },
-            run_id=run_id,
-            severity="INFO" if deterministic_status in {GateStatus.PASS, GateStatus.APPROVED, GateStatus.CONDITIONAL} else "WARNING",
+            DomainEvent(
+                event_type="role_step_completed",
+                actor_id=role_actor.value,
+                actor_role=role_actor,
+                payload={
+                    "department": dept.value,
+                    "role": role.value,
+                    "round": round_num,
+                    "model": resp.model,
+                    "provider": resp.provider,
+                    "status": deterministic_status.value,
+                    "tokens": resp.tokens_in + resp.tokens_out,
+                    "cost_usd": resp.cost_usd,
+                    "summary": resp.text[:300],
+                },
+                run_id=run_id,
+                severity="INFO"
+                if deterministic_status in {GateStatus.PASS, GateStatus.APPROVED, GateStatus.CONDITIONAL}
+                else "WARNING",
+            )
         )
         return step
 
@@ -281,12 +288,16 @@ class DepartmentRunner:
                 f"(max {self.config.governance.max_rework_rounds} rework rounds). "
                 f"Unresolved defects: {rework_feedback}"
             )
+            esc_actor = _dept_actor(department)
             self.audit_log.append(
-                _dept_actor(department),
-                "department_escalated_to_owner",
-                {"department": department.value, "rounds": max_rounds, "reason": escalation_reason},
-                run_id=run_id,
-                severity="WARNING",
+                DomainEvent(
+                    event_type="department_escalated_to_owner",
+                    actor_id=esc_actor.value,
+                    actor_role=esc_actor,
+                    payload={"department": department.value, "rounds": max_rounds, "reason": escalation_reason},
+                    run_id=run_id,
+                    severity="WARNING",
+                )
             )
             return DepartmentRunResult(
                 department=department,

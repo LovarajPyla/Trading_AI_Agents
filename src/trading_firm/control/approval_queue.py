@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from trading_firm.control.audit_log import AuditLog
+from trading_firm.domain.types import ActorRole, DomainEvent
 from trading_firm.models.permissions import PermissionAction, require_permission
 from trading_firm.models.schemas import (
     ActorType,
@@ -19,10 +19,11 @@ from trading_firm.models.schemas import (
     OrderRequest,
     SourceCitation,
 )
+from trading_firm.ports.audit import AuditLogPort
 
 
 class ApprovalQueue:
-    def __init__(self, db_path: Path, audit_log: AuditLog, timeout_hours: int = 24) -> None:
+    def __init__(self, db_path: Path, audit_log: AuditLogPort, timeout_hours: int = 24) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.audit_log = audit_log
@@ -102,10 +103,13 @@ class ApprovalQueue:
                 )
         for aid in expired_ids:
             self.audit_log.append(
-                ActorType.CONTROL_LAYER,
-                "approval_expired_rejected",
-                {"approval_id": aid},
-                severity="WARNING",
+                DomainEvent(
+                    event_type="approval_expired_rejected",
+                    actor_id=ActorRole.CONTROL_LAYER.value,
+                    actor_role=ActorRole.CONTROL_LAYER,
+                    payload={"approval_id": aid},
+                    severity="WARNING",
+                )
             )
         return len(expired_ids)
 
@@ -157,18 +161,22 @@ class ApprovalQueue:
                     item.run_id,
                 ),
             )
+        enq_role = ActorRole.EXECUTION_DEPT if kind == "order" else ActorRole.CEO
         self.audit_log.append(
-            ActorType.EXECUTION_DEPT if kind == "order" else ActorType.CEO,
-            "approval_enqueued",
-            {
-                "approval_id": item.approval_id,
-                "kind": kind,
-                "title": title,
-                "symbol": order.symbol if order else None,
-                "side": order.side.value if order else None,
-                "quantity": order.quantity if order else None,
-            },
-            run_id=run_id,
+            DomainEvent(
+                event_type="approval_enqueued",
+                actor_id=enq_role.value,
+                actor_role=enq_role,
+                payload={
+                    "approval_id": item.approval_id,
+                    "kind": kind,
+                    "title": title,
+                    "symbol": order.symbol if order else None,
+                    "side": order.side.value if order else None,
+                    "quantity": order.quantity if order else None,
+                },
+                run_id=run_id,
+            )
         )
         return item
 
@@ -205,11 +213,15 @@ class ApprovalQueue:
             try:
                 require_permission(actor, PermissionAction.APPROVE_ORDERS)
             except PermissionError as exc:
+                role = ActorRole(actor.value)
                 self.audit_log.append(
-                    actor,
-                    "permission_denied",
-                    {"action": "approve_order", "approval_id": approval_id, "error": str(exc)},
-                    severity="CRITICAL",
+                    DomainEvent(
+                        event_type="permission_denied",
+                        actor_id=role.value,
+                        actor_role=role,
+                        payload={"action": "approve_order", "approval_id": approval_id, "error": str(exc)},
+                        severity="CRITICAL",
+                    )
                 )
                 raise
 
@@ -230,11 +242,15 @@ class ApprovalQueue:
                 """,
                 (new_status, now.isoformat(), actor.value, note, approval_id),
             )
+        role = ActorRole(actor.value)
         self.audit_log.append(
-            actor,
-            "approval_decided",
-            {"approval_id": approval_id, "decision": new_status, "note": note},
-            run_id=item.run_id,
+            DomainEvent(
+                event_type="approval_decided",
+                actor_id=role.value,
+                actor_role=role,
+                payload={"approval_id": approval_id, "decision": new_status, "note": note},
+                run_id=item.run_id,
+            )
         )
         updated = self.get(approval_id)
         assert updated is not None

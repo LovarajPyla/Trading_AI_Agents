@@ -1,4 +1,4 @@
-"""Idempotency and single-use approval consumption store ports."""
+"""Idempotency, single-use approval consumption, and atomic claim ports."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ class IdempotencyStorePort(Protocol):
 
     def mark_executed(self, key: str, fill_id: str, executed_at: datetime) -> None: ...
 
+    def mark_unknown(self, key: str) -> None: ...
+
     def release(self, key: str) -> None: ...
+
+    def list_unresolved(self) -> list[tuple[str, str, str]]: ...
 
 
 class UsedApprovalStorePort(Protocol):
@@ -25,3 +29,17 @@ class UsedApprovalStorePort(Protocol):
         order_digest: str,
         consumed_at: datetime,
     ) -> bool: ...
+
+
+class AtomicOrderClaimPort(Protocol):
+    """Atomically claims an idempotency key AND consumes an approval_id in ONE transaction."""
+
+    def claim_and_consume(
+        self,
+        *,
+        idempotency_key: str,
+        order_id: str,
+        approval_id: str | None,
+        order_digest: str | None,
+        now: datetime,
+    ) -> tuple[bool, str]: ...

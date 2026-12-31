@@ -15,7 +15,7 @@ import threading
 from collections import deque
 from decimal import Decimal
 
-from trading_firm.domain.auth import ActorTokenService, ApprovalSigner
+from trading_firm.domain.auth import ActorTokenService, ApprovalSigner, ApprovalVerifier
 from trading_firm.domain.auto_trip import rules_requiring_trip
 from trading_firm.domain.risk_checks import DEFAULT_RISK_CHECKS, OrderCheckContext, RiskCheckFn
 from trading_firm.domain.types import (
@@ -35,7 +35,11 @@ from trading_firm.domain.types import (
 from trading_firm.ports.audit import AuditLogPort
 from trading_firm.ports.broker import BrokerPort
 from trading_firm.ports.clock import ClockPort
-from trading_firm.ports.idempotency import IdempotencyStorePort, UsedApprovalStorePort
+from trading_firm.ports.idempotency import (
+    AtomicOrderClaimPort,
+    IdempotencyStorePort,
+    UsedApprovalStorePort,
+)
 from trading_firm.ports.kill_switch import KillSwitchReader, KillSwitchTrigger
 from trading_firm.ports.reconciliation import ReconciliationPort
 
@@ -59,7 +63,7 @@ class OrderGate:
         kill_switch_trigger: KillSwitchTrigger,
         control_actor: AuthenticatedActor,
         token_service: ActorTokenService,
-        approval_signer: ApprovalSigner,
+        approval_signer: ApprovalVerifier | ApprovalSigner,
         used_approvals: UsedApprovalStorePort,
         idempotency_store: IdempotencyStorePort,
         reconciliation: ReconciliationPort,
@@ -68,6 +72,7 @@ class OrderGate:
         limits: RiskLimits,
         known_symbols: frozenset[str] = frozenset(),
         risk_checks: tuple[RiskCheckFn, ...] = DEFAULT_RISK_CHECKS,
+        atomic_claim: AtomicOrderClaimPort | None = None,
     ) -> None:
         self._broker = broker
         self._ks_reader = kill_switch_reader
@@ -77,6 +82,7 @@ class OrderGate:
         self._approval_signer = approval_signer
         self._used_approvals = used_approvals
         self._idempotency = idempotency_store
+        self._atomic_claim = atomic_claim
         self._reconciliation = reconciliation
         self._audit = audit_log
         self._clock = clock
@@ -106,6 +112,21 @@ class OrderGate:
 
     def get_fills(self, limit: int = 100) -> list[Fill]:
         return self._broker.get_fills(limit=limit)
+
+    def resolve_unresolved_orders(self) -> list[tuple[str, str]]:
+        """Resolve CLAIMED/UNKNOWN idempotency keys via broker fill lookup (never auto-retry)."""
+        now = self._clock.now_utc()
+        known_fills = {f.order_id: f.fill_id for f in self._broker.get_fills(limit=500)}
+        outcomes: list[tuple[str, str]] = []
+        for key, order_id, _status in self._idempotency.list_unresolved():
+            fill_id = known_fills.get(order_id)
+            if fill_id is not None:
+                self._idempotency.mark_executed(key, fill_id, now)
+                outcomes.append((key, "EXECUTED"))
+            else:
+                self._idempotency.release(key)
+                outcomes.append((key, "RELEASED"))
+        return outcomes
 
     def reconcile(self) -> tuple[bool, tuple[str, ...]]:
         snap = self._broker.get_snapshot()
@@ -216,21 +237,34 @@ class OrderGate:
 
         now = self._clock.now_utc()
         # Atomically claim idempotency key AND consume single-use approval ID BEFORE sending
-        if not self._idempotency.try_claim(order.idempotency_key, order.order_id, now):
-            res = self.validate(approved, latest_prices=latest_prices)
-            raise OrderRejectedError(res)
+        if self._atomic_claim is not None:
+            ok, _reason = self._atomic_claim.claim_and_consume(
+                idempotency_key=order.idempotency_key,
+                order_id=order.order_id,
+                approval_id=approved.approval_id if self._limits.require_owner_approval else None,
+                order_digest=approved.order_digest if self._limits.require_owner_approval else None,
+                now=now,
+            )
+            if not ok:
+                res = self.validate(approved, latest_prices=latest_prices)
+                raise OrderRejectedError(res)
+        else:
+            if not self._idempotency.try_claim(order.idempotency_key, order.order_id, now):
+                res = self.validate(approved, latest_prices=latest_prices)
+                raise OrderRejectedError(res)
 
-        if self._limits.require_owner_approval and not self._used_approvals.try_consume(
-            approved.approval_id, approved.order_digest, now
-        ):
-            self._idempotency.release(order.idempotency_key)
-            res = self.validate(approved, latest_prices=latest_prices)
-            raise OrderRejectedError(res)
+            if self._limits.require_owner_approval and not self._used_approvals.try_consume(
+                approved.approval_id, approved.order_digest, now
+            ):
+                self._idempotency.release(order.idempotency_key)
+                res = self.validate(approved, latest_prices=latest_prices)
+                raise OrderRejectedError(res)
 
         try:
             fill = self._broker.place_order(order)
         except Exception as exc:  # noqa: BLE001
-            self._idempotency.release(order.idempotency_key)
+            # Mark UNKNOWN instead of releasing: ambiguous broker outcomes are NEVER auto-retried.
+            self._idempotency.mark_unknown(order.idempotency_key)
             self._ks_trigger.record_execution_error(str(exc))
             raise
 

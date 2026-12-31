@@ -148,11 +148,26 @@ def approvals(root: RootOpt = None) -> None:
 def approve(
     approval_id: str = typer.Argument(..., help="Approval ID to approve and execute via Order Gate"),
     note: str = typer.Option("Approved by Owner via CLI", help="Approval note"),
+    signed_approval_file: Annotated[
+        Path | None,
+        typer.Option(
+            help="Path to owner-signed Ed25519 ApprovedOrder JSON envelope (required when server has public key only)",
+        ),
+    ] = None,
     root: RootOpt = None,
 ) -> None:
     """Owner-approve a pending order and execute it through the deterministic Order Gate."""
+    import json
+
     firm = _load_firm(root)
-    updated = firm.owner_decide_approval(approval_id, approve=True, note=note)
+    signed = (
+        json.loads(signed_approval_file.read_text(encoding="utf-8"))
+        if signed_approval_file is not None
+        else None
+    )
+    updated = firm.owner_decide_approval(
+        approval_id, approve=True, note=note, signed_approval=signed
+    )
     console.print(f"[bold]{updated.approval_id}[/bold] → {updated.status} ({updated.decision_note})")
 
 
@@ -208,24 +223,24 @@ def audit(
     limit: int = typer.Option(25, help="Number of recent events to show"),
     root: RootOpt = None,
 ) -> None:
-    """Verify SHA-256 hash chain and print recent append-only audit log entries."""
+    """Verify HMAC-SHA256 hash chain + external anchor and print recent append-only audit entries."""
     firm = _load_firm(root)
-    ok, count, msg = firm.audit_log.verify_integrity()
-    console.print(f"Integrity: [{'green' if ok else 'red'} bold]{msg}[/]")
-    table = Table(title=f"Recent Audit Log (last {limit} of {count})")
+    integrity = firm.audit_log.verify_integrity()
+    console.print(f"Integrity: [{'green' if integrity.ok else 'red'} bold]{integrity.detail}[/]")
+    table = Table(title=f"Recent Audit Log (last {limit} of {integrity.entry_count})")
     table.add_column("Seq")
     table.add_column("Actor")
     table.add_column("Event")
     table.add_column("Severity")
     table.add_column("Hash (prefix)")
     for ev in firm.audit_log.list_events(limit=limit):
-        table.add_row(str(ev["seq"]), ev["actor"], ev["event_type"], ev["severity"], ev["entry_hash"][:12])
+        table.add_row(str(ev.seq), ev.actor_id, ev.event_type, ev.severity, ev.entry_hash[:12])
     console.print(table)
 
 
 auth_app = typer.Typer(
     name="auth",
-    help="Provision fail-closed Owner web authentication credentials (argon2id + TOTP)",
+    help="Provision fail-closed Owner web authentication and Ed25519 signing keys",
     no_args_is_help=True,
 )
 app.add_typer(auth_app, name="auth")
@@ -252,6 +267,20 @@ def init_owner(
     console.print(f"export TRADING_FIRM_OWNER_PASSWORD_HASH='{pw_hash}'")
     console.print(f"export TRADING_FIRM_OWNER_TOTP_SECRET='{totp_secret}'")
     console.print(f"\n[cyan]Authenticator provisioning URI:[/cyan]\n{uri}")
+
+
+@auth_app.command("keygen")
+def keygen() -> None:
+    """Generate an Ed25519 Owner approval keypair (put PUBLIC key on server, keep PRIVATE key offline)."""
+    from trading_firm.adapters.signing_ed25519 import Ed25519OwnerSigner
+
+    signer = Ed25519OwnerSigner.generate()
+    console.print("[bold green]Ed25519 Owner keypair generated.[/bold green]")
+    console.print(f"Server env (public key only):\nexport TRADING_FIRM_OWNER_PUBLIC_KEY='{signer.public_key_base64()}'")
+    console.print(
+        f"\n[yellow]Keep strictly on your own device (NEVER put on server or git):[/yellow]\n"
+        f"OWNER_ED25519_PRIVATE_KEY='{signer.private_key_base64()}'"
+    )
 
 
 @app.command()

@@ -26,8 +26,9 @@ from trading_firm.adapters.idempotency_sqlite import SqliteIdempotencyStore, Sql
 from trading_firm.adapters.kill_switch_file import FileKillSwitchStore
 from trading_firm.adapters.reconciliation import LedgerReconciliationAdapter
 from trading_firm.adapters.secrets_env import EnvSecretProvider
+from trading_firm.adapters.signing_ed25519 import Ed25519OwnerSigner, Ed25519SignatureVerifier
 from trading_firm.config import FirmConfig
-from trading_firm.domain.auth import ActorTokenService, ApprovalSigner
+from trading_firm.domain.auth import ActorTokenService, ApprovalVerifier
 from trading_firm.domain.kill_switch import KillSwitchService
 from trading_firm.domain.order_gate import OrderGate
 from trading_firm.domain.types import (
@@ -56,6 +57,10 @@ def enforce_mode_safety(cfg: FirmConfig) -> None:
         raise LiveModeGuardError("Live mode blocked: enforce_market_hours must be true in live mode")
     if not cfg.risk_limits.require_owner_approval:
         raise LiveModeGuardError("Live mode blocked: require_owner_approval must be true in live mode")
+    if not os.environ.get("TRADING_FIRM_OWNER_PUBLIC_KEY", "").strip():
+        raise LiveModeGuardError(
+            "Live mode blocked: TRADING_FIRM_OWNER_PUBLIC_KEY (Ed25519 public key) must be set"
+        )
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,9 @@ class OwnerControlHandle:
     actor: AuthenticatedActor
     kill_switch_reset: KillSwitchReset
     kill_switch_trigger: KillSwitchTrigger
-    approval_signer: ApprovalSigner
+    # None when server holds ONLY the external Owner Ed25519 public key (production invariant).
+    approval_signer: Ed25519OwnerSigner | None
+    approval_verifier: ApprovalVerifier
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,8 @@ class HardenedControlPlane:
     used_approvals: SqliteUsedApprovalStore
     control_actor: AuthenticatedActor
     owner_handle: OwnerControlHandle
+    mode: str
+    account_id: str
 
 
 def build_control_plane(
@@ -94,9 +103,11 @@ def build_control_plane(
     db_path: Path | None = None,
     kill_switch_path: Path | None = None,
     anchor_path: Path | None = None,
+    owner_public_key_b64: str | None = None,
 ) -> HardenedControlPlane:
     enforce_mode_safety(cfg)
     is_paper = cfg.firm.mode == "paper"
+    account_id = os.environ.get("TRADING_FIRM_ACCOUNT_ID", f"{cfg.firm.mode}_default").strip() or f"{cfg.firm.mode}_default"
     clk = clock or SystemClock()
     secrets = EnvSecretProvider(allow_dev_ephemeral=is_paper)
 
@@ -104,8 +115,26 @@ def build_control_plane(
         owner_key=secrets.get_bytes("OWNER_SIGNING_KEY"),
         agent_key=secrets.get_bytes("ACTOR_SIGNING_KEY"),
     )
-    approval_signer = ApprovalSigner(secrets.get_bytes("OWNER_APPROVAL_KEY"))
     audit_key = secrets.get_bytes("AUDIT_SIGNING_KEY")
+
+    # Ed25519 owner-side approval verification: OrderGate receives ONLY the public key verifier.
+    owner_signer: Ed25519OwnerSigner | None = None
+    sig_verifier = (
+        Ed25519SignatureVerifier.from_base64(owner_public_key_b64)
+        if owner_public_key_b64
+        else Ed25519SignatureVerifier.from_env()
+    )
+    if sig_verifier is None:
+        if not is_paper:
+            raise LiveModeGuardError("Live mode requires TRADING_FIRM_OWNER_PUBLIC_KEY")
+        # Paper-only ephemeral keypair so local demos/tests work without committing keys.
+        owner_signer = Ed25519OwnerSigner.generate()
+        sig_verifier = owner_signer.verifier()
+    approval_verifier = ApprovalVerifier(
+        sig_verifier,
+        expected_mode=cfg.firm.mode,
+        expected_account=account_id,
+    )
 
     resolved_db = Path(db_path) if db_path else cfg.db_file
     resolved_ks = Path(kill_switch_path) if kill_switch_path else cfg.kill_switch_path
@@ -182,9 +211,10 @@ def build_control_plane(
         kill_switch_trigger=ks_service.triggerer,
         control_actor=control_actor,
         token_service=token_service,
-        approval_signer=approval_signer,
+        approval_signer=approval_verifier,
         used_approvals=used_approvals,
         idempotency_store=idempotency,
+        atomic_claim=idempotency,
         reconciliation=reconciliation,
         audit_log=audit_log,
         clock=clk,
@@ -195,7 +225,8 @@ def build_control_plane(
         actor=owner_actor,
         kill_switch_reset=ks_service.resetter,
         kill_switch_trigger=ks_service.triggerer,
-        approval_signer=approval_signer,
+        approval_signer=owner_signer,
+        approval_verifier=approval_verifier,
     )
     return HardenedControlPlane(
         clock=clk,
@@ -212,4 +243,6 @@ def build_control_plane(
         used_approvals=used_approvals,
         control_actor=control_actor,
         owner_handle=owner_handle,
+        mode=cfg.firm.mode,
+        account_id=account_id,
     )

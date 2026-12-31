@@ -69,3 +69,29 @@ def test_domain_uses_no_float_annotations_or_calls() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and node.id == "float":
                 raise AssertionError(f"{name}:{node.lineno}: use Decimal, not float")
+
+
+FORBIDDEN_LEGACY_MODULES = (
+    "trading_firm.control.order_gate",
+    "trading_firm.control.kill_switch",
+    "trading_firm.control.audit_log",
+    "trading_firm.broker.paper",
+)
+
+
+def test_no_legacy_control_or_paper_broker_imports() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    for base in (repo_root / "src", repo_root / "tests"):
+        for path in sorted(base.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        assert not alias.name.startswith(FORBIDDEN_LEGACY_MODULES), (
+                            f"{path}: forbidden legacy import '{alias.name}'"
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    assert not node.module.startswith(FORBIDDEN_LEGACY_MODULES), (
+                        f"{path}: forbidden legacy import from '{node.module}'"
+                    )
+

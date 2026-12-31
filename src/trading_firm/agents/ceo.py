@@ -6,37 +6,44 @@ from typing import Any
 
 from trading_firm.agents.spec_loader import SpecCatalog
 from trading_firm.config import FirmConfig
-from trading_firm.control.audit_log import AuditLog
 from trading_firm.control.budgets import BudgetTracker
-from trading_firm.control.kill_switch import KillSwitch
 from trading_firm.data.citations import SourceRegistry
+from trading_firm.domain.types import ActorRole, AuthenticatedActor, DomainEvent
 from trading_firm.llm.providers import build_llm_client
 from trading_firm.models.schemas import (
-    ActorType,
     ApprovalItem,
     BacktestReport,
     DepartmentRunResult,
 )
+from trading_firm.ports.audit import AuditLogPort
+from trading_firm.ports.kill_switch import KillSwitchReader, KillSwitchTrigger
 
 
 class CEOAgent:
-    """Translates Owner goals into department briefs, monitors budgets, and compiles the daily report."""
+    """Translates Owner goals into department briefs, monitors budgets, and compiles the daily report.
+
+    Holds ONLY KillSwitchReader (+ optional Trigger with CEO actor token) — NEVER KillSwitchReset or BrokerPort.
+    """
 
     def __init__(
         self,
         *,
         config: FirmConfig,
         specs: SpecCatalog,
-        kill_switch: KillSwitch,
+        kill_switch: KillSwitchReader,
         budgets: BudgetTracker,
-        audit_log: AuditLog,
+        audit_log: AuditLogPort,
+        kill_switch_trigger: KillSwitchTrigger | None = None,
+        ceo_actor: AuthenticatedActor | None = None,
     ) -> None:
         self.config = config
         self.specs = specs
         self.kill_switch = kill_switch
+        self._kill_switch_trigger = kill_switch_trigger
+        self._ceo_actor = ceo_actor
         self.budgets = budgets
         self.audit_log = audit_log
-        # Intentionally holds NO broker adapter or broker credentials!
+        # Intentionally holds NO broker adapter, NO broker credentials, and NO KillSwitchReset!
 
     def plan_cycle(self, goal: str, run_id: str) -> dict[str, Any]:
         self.kill_switch.ensure_disarmed("ceo.plan_cycle")
@@ -69,16 +76,21 @@ class CEOAgent:
             "dispatch_order": ["research", "backtest", "execution"],
         }
         self.audit_log.append(
-            ActorType.CEO,
-            "ceo_cycle_planned",
-            {"goal": goal, "model": resp.model, "summary": resp.text[:300]},
-            run_id=run_id,
+            DomainEvent(
+                event_type="ceo_cycle_planned",
+                actor_id="ceo",
+                actor_role=ActorRole.CEO,
+                payload={"goal": goal, "model": resp.model, "summary": resp.text[:300]},
+                run_id=run_id,
+            )
         )
         return plan
 
     def trigger_emergency_stop(self, reason: str, run_id: str | None = None) -> None:
         """CEO can TRIGGER the kill switch, but can NEVER reset it."""
-        self.kill_switch.trigger(ActorType.CEO, reason, source="ceo", run_id=run_id)
+        if self._kill_switch_trigger is None or self._ceo_actor is None:
+            raise PermissionError("CEO kill-switch trigger capability not wired")
+        self._kill_switch_trigger.trigger(self._ceo_actor, reason, source="ceo", run_id=run_id)
 
     def compose_daily_report(
         self,

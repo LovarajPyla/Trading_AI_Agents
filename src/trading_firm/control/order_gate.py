@@ -71,6 +71,10 @@ class OrderGate:
         """Read-only portfolio view safe to expose to agents and UI."""
         return self._broker.get_portfolio_snapshot(latest_prices)
 
+    def get_fills(self, limit: int = 100) -> list[FillReport]:
+        """Read-only fill history view safe to expose to UI without leaking the broker handle."""
+        return self._broker.get_fills(limit=limit)
+
     def reconcile(self, expected_positions: dict[str, int]) -> tuple[bool, list[str]]:
         """Reconcile internal expected positions against broker ledger."""
         snap = self._broker.get_portfolio_snapshot()

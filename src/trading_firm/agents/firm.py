@@ -153,6 +153,10 @@ class TradingFirm:
             ActorType.OWNER, confirmation, latest_prices=latest_prices
         )
 
+    def get_fills(self, limit: int = 100) -> list[FillReport]:
+        """Read-only fill history delegated through OrderGate (never exposing broker directly)."""
+        return self.order_gate.get_fills(limit=limit)
+
     def owner_decide_approval(
         self,
         approval_id: str,

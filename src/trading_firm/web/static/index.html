@@ -148,6 +148,17 @@
     background: var(--surface); border: 1px solid var(--red); border-radius: 12px;
     padding: 20px; max-width: 460px; width: 100%;
   }
+  .modal.auth-modal { border-color: var(--accent); max-width: 400px; }
+  .auth-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+  .auth-field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  input[type="password"], input[type="text"].full {
+    width: 100%; padding: 9px 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px;
+  }
+  .session-pill {
+    font-size: 11px; color: var(--muted); font-family: var(--mono);
+    padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface);
+  }
   .empty { color: var(--muted); font-size: 13px; padding: 18px 0; text-align: center; }
   .pos-bar { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; margin-top: 4px; width: 90px; }
   .pos-fill { height: 100%; background: var(--accent); }
@@ -165,9 +176,11 @@
     </div>
   </div>
   <div class="btn-group">
+    <span id="sessionPill" class="session-pill hidden"></span>
     <button id="btnTriggerKill" class="btn-kill" onclick="triggerKill()">EMERGENCY KILL SWITCH</button>
-    <button id="btnResetKill" onclick="resetKill()" class="hidden">Owner Reset Kill Switch</button>
+    <button id="btnResetKill" onclick="openResetKillModal()" class="hidden">Owner Reset Kill Switch</button>
     <button class="btn-danger-outline" onclick="openCloseAllModal()">Close All Positions…</button>
+    <button id="btnLogout" class="hidden" onclick="logout()">Logout</button>
   </div>
 </div>
 
@@ -281,15 +294,52 @@
   </section>
 </div>
 
-<!-- Separate confirmed Close All Positions Modal -->
+<!-- Owner Login Overlay (fail-closed: shown whenever session is missing/expired) -->
+<div id="loginModal" class="modal-bg hidden">
+  <div class="modal auth-modal">
+    <h3 style="margin-top:0;">Owner Sign In (argon2id + TOTP)</h3>
+    <p style="font-size:12px;color:var(--muted);margin-top:0;">
+      All dashboard reads and actions require an authenticated session. Provision credentials with <code>trading-firm auth init-owner</code>.
+    </p>
+    <div id="loginErr" class="err-banner hidden" style="margin-bottom:10px;"></div>
+    <form onsubmit="submitLogin(event)">
+      <div class="auth-field"><label for="loginUser">Username</label><input id="loginUser" class="full" type="text" autocomplete="username" value="owner" required /></div>
+      <div class="auth-field"><label for="loginPass">Password</label><input id="loginPass" type="password" autocomplete="current-password" required /></div>
+      <div class="auth-field"><label for="loginTotp">Authenticator 6-digit TOTP</label><input id="loginTotp" class="full" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" required /></div>
+      <div class="btn-group" style="justify-content:flex-end;">
+        <button id="btnLoginSubmit" type="submit" class="btn-primary">Sign In</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Step-up Reset Kill Switch Modal -->
+<div id="resetKillModal" class="modal-bg hidden">
+  <div class="modal">
+    <h3 style="margin-top:0;color:#fca5a5;">Step-Up: Owner Reset Kill Switch</h3>
+    <p style="font-size:13px;color:var(--muted);">
+      Enter a <strong>fresh</strong> 6-digit TOTP code and type <code>CONFIRM RESET</code> after verifying data, risk limits, and broker state are safe.
+    </p>
+    <div class="auth-field"><label for="resetTotpInput">Fresh TOTP Code</label><input id="resetTotpInput" class="full" type="text" inputmode="numeric" maxlength="6" placeholder="000000" /></div>
+    <div class="auth-field"><label for="resetConfirmInput">Confirmation Phrase</label><input id="resetConfirmInput" class="full" type="text" placeholder="CONFIRM RESET" /></div>
+    <div class="auth-field"><label for="resetNoteInput">Verification Note</label><input id="resetNoteInput" class="full" type="text" value="Owner verified safe via Dashboard" /></div>
+    <div class="btn-group" style="justify-content:flex-end;">
+      <button onclick="closeResetKillModal()">Cancel</button>
+      <button class="btn-kill" onclick="confirmResetKill()">Disarm Kill Switch</button>
+    </div>
+  </div>
+</div>
+
+<!-- Separate confirmed Close All Positions Modal (requires step-up TOTP + phrase) -->
 <div id="closeAllModal" class="modal-bg hidden">
   <div class="modal">
     <h3 style="margin-top:0;color:#fca5a5;">Separate Action: Close All Positions</h3>
     <p style="font-size:13px;color:var(--muted);">
       Triggering the Kill Switch <strong>never</strong> sells holdings automatically.
-      This separate action liquidates every open paper holding. Type <code>CONFIRM CLOSE ALL</code> to proceed.
+      This separate action liquidates every open paper holding. Enter a <strong>fresh</strong> 6-digit TOTP code and type <code>CONFIRM CLOSE ALL</code> to proceed.
     </p>
-    <input id="closeConfirmInput" type="text" placeholder="CONFIRM CLOSE ALL" style="width:100%;margin-bottom:12px;" />
+    <div class="auth-field"><label for="closeTotpInput">Fresh TOTP Code</label><input id="closeTotpInput" class="full" type="text" inputmode="numeric" maxlength="6" placeholder="000000" /></div>
+    <div class="auth-field"><label for="closeConfirmInput">Confirmation Phrase</label><input id="closeConfirmInput" class="full" type="text" placeholder="CONFIRM CLOSE ALL" /></div>
     <div class="btn-group" style="justify-content:flex-end;">
       <button onclick="closeCloseAllModal()">Cancel</button>
       <button class="btn-kill" onclick="confirmCloseAll()">Liquidate All Positions</button>
@@ -302,6 +352,27 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let toastTimer;
+let csrfToken = '';
+
+function setSessionState(data) {
+  csrfToken = data.csrf_token || '';
+  const exp = data.expires_at ? new Date(data.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  $('sessionPill').textContent = `${data.username} (${data.role}) · exp ${exp}`;
+  $('sessionPill').classList.remove('hidden');
+  $('btnLogout').classList.remove('hidden');
+  $('loginModal').classList.add('hidden');
+}
+
+function showLoginOverlay(msg = '') {
+  csrfToken = '';
+  $('sessionPill').classList.add('hidden');
+  $('btnLogout').classList.add('hidden');
+  $('loginErr').textContent = msg;
+  $('loginErr').classList.toggle('hidden', !msg);
+  $('loginPass').value = '';
+  $('loginTotp').value = '';
+  $('loginModal').classList.remove('hidden');
+}
 
 function toast(msg, isErr = false) {
   const el = $('toast');
@@ -331,11 +402,17 @@ function switchTab(name) {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  });
+  const method = (opts.method || 'GET').toUpperCase();
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  if (method !== 'GET' && path !== '/api/auth/login' && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  const res = await fetch(path, { credentials: 'same-origin', ...opts, headers });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/step-up') {
+    showLoginOverlay('Session expired or authentication required.');
+    throw new Error(data.detail || 'Authentication required');
+  }
   if (!res.ok) throw new Error(data.detail || res.statusText);
   return data;
 }
@@ -639,13 +716,68 @@ async function triggerKill() {
   }
 }
 
-async function resetKill() {
-  if (!confirm('Confirm Owner Reset: You have verified data, limits, and broker state are safe to resume?')) return;
+async function submitLogin(ev) {
+  ev.preventDefault();
+  $('btnLoginSubmit').disabled = true;
+  $('loginErr').classList.add('hidden');
   try {
+    const data = await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: $('loginUser').value.trim(),
+        password: $('loginPass').value,
+        totp_code: $('loginTotp').value.trim(),
+      }),
+    });
+    setSessionState(data);
+    await loadAll();
+    await loadAudit();
+  } catch (e) {
+    $('loginErr').textContent = e.message;
+    $('loginErr').classList.remove('hidden');
+  } finally {
+    $('btnLoginSubmit').disabled = false;
+  }
+}
+
+async function logout() {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } finally {
+    showLoginOverlay('');
+  }
+}
+
+async function performStepUp(totpCode) {
+  const code = (totpCode || '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    throw new Error('Enter a fresh 6-digit authenticator TOTP code.');
+  }
+  const updated = await api('/api/auth/step-up', {
+    method: 'POST',
+    body: JSON.stringify({ totp_code: code }),
+  });
+  setSessionState(updated);
+}
+
+function openResetKillModal() {
+  $('resetTotpInput').value = '';
+  $('resetConfirmInput').value = '';
+  $('resetKillModal').classList.remove('hidden');
+}
+function closeResetKillModal() { $('resetKillModal').classList.add('hidden'); }
+
+async function confirmResetKill() {
+  try {
+    await performStepUp($('resetTotpInput').value);
     await api('/api/kill-switch/reset', {
       method: 'POST',
-      body: JSON.stringify({ note: 'Owner verified safe via Dashboard' }),
+      body: JSON.stringify({
+        note: $('resetNoteInput').value,
+        confirmation: $('resetConfirmInput').value,
+      }),
     });
+    closeResetKillModal();
     toast('Kill Switch DISARMED by Owner');
     await loadAll();
     await loadAudit();
@@ -654,11 +786,16 @@ async function resetKill() {
   }
 }
 
-function openCloseAllModal() { $('closeConfirmInput').value = ''; $('closeAllModal').classList.remove('hidden'); }
+function openCloseAllModal() {
+  $('closeTotpInput').value = '';
+  $('closeConfirmInput').value = '';
+  $('closeAllModal').classList.remove('hidden');
+}
 function closeCloseAllModal() { $('closeAllModal').classList.add('hidden'); }
 
 async function confirmCloseAll() {
   try {
+    await performStepUp($('closeTotpInput').value);
     const res = await api('/api/positions/close-all', {
       method: 'POST',
       body: JSON.stringify({ confirmation: $('closeConfirmInput').value }),
@@ -672,7 +809,19 @@ async function confirmCloseAll() {
   }
 }
 
-loadAll().then(loadAudit);
+async function bootstrapSession() {
+  const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+  if (res.status === 200) {
+    const data = await res.json();
+    setSessionState(data);
+    await loadAll();
+    await loadAudit();
+  } else {
+    showLoginOverlay('');
+  }
+}
+
+bootstrapSession();
 </script>
 </body>
 </html>

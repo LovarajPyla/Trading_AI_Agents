@@ -44,7 +44,8 @@ class DepartmentName(StrEnum):
 
 
 class GateStatus(StrEnum):
-    PASS = "PASS"
+    # Status enum label, not a password or credential (suppress B105 false positive)
+    PASS = "PASS"  # nosec B105
     FAIL = "FAIL"
     CONDITIONAL = "CONDITIONAL"
     APPROVED = "APPROVED"

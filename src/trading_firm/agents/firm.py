@@ -1,25 +1,43 @@
-"""Top-level TradingFirm orchestrator wiring Owner > CEO > Departments > Control Layer > Paper Broker."""
+"""Top-level TradingFirm orchestrator wired strictly to the hardened hexagonal control plane (Slice 2 / F2)."""
 
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime
+import sqlite3
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from trading_firm.agents.ceo import CEOAgent
+from trading_firm.agents.control_view import (
+    parse_signed_approval,
+    to_decimal_prices,
+    to_domain_order,
+    to_schema_check_result,
+    to_schema_fill,
+    to_schema_kill_state,
+    to_schema_snapshot,
+)
 from trading_firm.agents.department import DepartmentRunner
 from trading_firm.agents.spec_loader import SpecCatalog
-from trading_firm.broker.paper import PaperBroker
+from trading_firm.bootstrap import build_control_plane
 from trading_firm.config import FirmConfig, load_config
 from trading_firm.control.approval_queue import ApprovalQueue
-from trading_firm.control.audit_log import AuditLog
 from trading_firm.control.budgets import BudgetTracker
 from trading_firm.control.injection_guard import sanitize_untrusted_text
-from trading_firm.control.kill_switch import KillSwitch, KillSwitchTrippedError
-from trading_firm.control.order_gate import OrderGate
 from trading_firm.data.citations import SourceRegistry
 from trading_firm.data.store import MarketDataStore
+from trading_firm.domain.auth import compute_order_digest
+from trading_firm.domain.kill_switch import KillSwitchTrippedError
+from trading_firm.domain.order_gate import OrderRejectedError
+from trading_firm.domain.types import (
+    ActorRole,
+    ApprovedOrder,
+    AutoTripRuleId,
+    DomainEvent,
+    PermissionAction,
+)
 from trading_firm.models.schemas import (
     ActorType,
     ApprovalItem,
@@ -39,51 +57,63 @@ from trading_firm.strategy.backtester import run_backtest_suite
 
 
 class TradingFirm:
-    """Single composition root enforcing strict architectural isolation of broker credentials."""
+    """Single composition root backed by build_control_plane() (no legacy control/broker imports)."""
 
-    def __init__(self, config: FirmConfig | None = None, *, root_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        config: FirmConfig | None = None,
+        *,
+        root_dir: Path | None = None,
+        owner_public_key_b64: str | None = None,
+    ) -> None:
         self.config = config or load_config(root_dir)
         self.specs = SpecCatalog(self.config.specs_path)
 
-        # Control layer (deterministic plain code)
-        self.audit_log = AuditLog(self.config.db_file)
+        # Market data store (auto-seeded deterministically if empty; replaced in Slice 5 / F6)
+        self.data_store = MarketDataStore(self.config.db_file)
+        self.data_store.ensure_seeded()
+
+        # Single hardened control plane — sole BrokerPort lives privately inside order_gate.
+        self.control_plane = build_control_plane(
+            self.config,
+            known_symbols=frozenset(self.data_store.get_known_symbols()),
+            owner_public_key_b64=owner_public_key_b64,
+        )
+        self.audit_log = self.control_plane.audit_log
         self.approvals = ApprovalQueue(
             self.config.db_file,
             self.audit_log,
             timeout_hours=self.config.governance.approval_timeout_hours,
         )
-        self.kill_switch = KillSwitch(
-            self.config.kill_switch_path,
-            self.audit_log,
-            on_trigger_cancel_pending=self.approvals.cancel_all_pending,
+        # Cancel pending approvals automatically whenever the kill switch trips.
+        self.control_plane.kill_switch_service.set_cancel_pending_callback(
+            self.approvals.cancel_all_pending
         )
+        # Narrow public views: Reset capability stays strictly on private _owner_handle!
+        self.kill_switch = self.control_plane.kill_switch_reader
+        self._kill_switch_trigger = self.control_plane.kill_switch_trigger
+        self._owner_handle = self.control_plane.owner_handle
+        self.order_gate = self.control_plane.order_gate
         self.budgets = BudgetTracker(self.config.governance, self.audit_log)
 
-        # Market data store (auto-seeded deterministically if empty)
-        self.data_store = MarketDataStore(self.config.db_file)
-        self.data_store.ensure_seeded()
-
-        # Broker is private inside OrderGate — NEVER passed to CEO or department agents!
-        _paper_broker = PaperBroker(
-            self.config.db_file,
-            initial_capital_inr=float(self.config.firm.initial_capital_inr),
-            cost_config=self.config.costs,
+        # Issue least-privilege CEO actor token (TRIGGER_KILL_SWITCH only — never RESET/APPROVE).
+        now = self.control_plane.clock.now_utc()
+        ceo_actor = self.control_plane.token_service.issue(
+            actor_id="ceo",
+            role=ActorRole.CEO,
+            issued_at=now,
+            ttl=timedelta(hours=24),
+            scopes=frozenset({PermissionAction.TRIGGER_KILL_SWITCH, PermissionAction.READ_DATA}),
+            nonce=uuid4().hex,
         )
-        self.order_gate = OrderGate(
-            broker=_paper_broker,
-            kill_switch=self.kill_switch,
-            audit_log=self.audit_log,
-            limits=self.config.risk_limits,
-            known_symbols=self.data_store.get_known_symbols(),
-        )
-        # Keep private handle only for Owner-verified status tests inside this process
-        self._paper_broker_for_tests = _paper_broker
 
-        # Executive & Department runners (zero broker references)
+        # Executive & Department runners (zero broker references, zero KillSwitchReset!)
         self.ceo = CEOAgent(
             config=self.config,
             specs=self.specs,
             kill_switch=self.kill_switch,
+            kill_switch_trigger=self._kill_switch_trigger,
+            ceo_actor=ceo_actor,
             budgets=self.budgets,
             audit_log=self.audit_log,
         )
@@ -100,8 +130,6 @@ class TradingFirm:
         self._load_persisted_snapshots()
 
     def _init_snapshot_table(self) -> None:
-        import sqlite3
-
         with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(
@@ -115,9 +143,7 @@ class TradingFirm:
             )
 
     def _save_snapshot(self, key: str, payload_json: str) -> None:
-        import sqlite3
-
-        now = datetime.now(UTC).isoformat()
+        now = self.control_plane.clock.now_utc().isoformat()
         with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
             conn.execute(
                 """
@@ -129,8 +155,6 @@ class TradingFirm:
             )
 
     def _load_persisted_snapshots(self) -> None:
-        import sqlite3
-
         with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
             rows = conn.execute("SELECT key, payload_json FROM firm_snapshots").fetchall()
         for key, payload_json in rows:
@@ -142,20 +166,43 @@ class TradingFirm:
     # ---- Owner-level controls (sit ABOVE the CEO) ----
 
     def owner_trigger_kill_switch(self, reason: str = "Manual Owner emergency stop") -> KillSwitchState:
-        return self.kill_switch.trigger(ActorType.OWNER, reason, source="manual_owner")
+        st = self._owner_handle.kill_switch_trigger.trigger(
+            self._owner_handle.actor, reason, source="manual_owner"
+        )
+        return to_schema_kill_state(st)
 
     def owner_reset_kill_switch(self, note: str = "Owner verified safe to resume") -> KillSwitchState:
-        return self.kill_switch.reset(ActorType.OWNER, note=note)
+        st = self._owner_handle.kill_switch_reset.reset(self._owner_handle.actor, note=note)
+        return to_schema_kill_state(st)
 
     def owner_close_all_positions(self, confirmation: str) -> list[FillReport]:
         _, latest_prices = self.data_store.get_latest_prices()
-        return self.order_gate.close_all_positions(
-            ActorType.OWNER, confirmation, latest_prices=latest_prices
+        fills = self.order_gate.close_all_positions(
+            self._owner_handle.actor,
+            confirmation,
+            latest_prices=to_decimal_prices(latest_prices),
         )
+        return [to_schema_fill(f) for f in fills]
 
     def get_fills(self, limit: int = 100) -> list[FillReport]:
-        """Read-only fill history delegated through OrderGate (never exposing broker directly)."""
-        return self.order_gate.get_fills(limit=limit)
+        """Read-only fill history delegated strictly through OrderGate."""
+        return [to_schema_fill(f) for f in self.order_gate.get_fills(limit=limit)]
+
+    def _unsigned_preview_approval(self, req: OrderRequest) -> ApprovedOrder:
+        dom = to_domain_order(req)
+        now = self.control_plane.clock.now_utc()
+        return ApprovedOrder(
+            approval_id="preview_unsigned",
+            order=dom,
+            order_digest=compute_order_digest(dom),
+            approved_by="",
+            approved_at=now,
+            expires_at=now + timedelta(hours=1),
+            owner_signature="",
+            mode=self.control_plane.mode,
+            account=self.control_plane.account_id,
+            valid_from=now,
+        )
 
     def owner_decide_approval(
         self,
@@ -163,6 +210,7 @@ class TradingFirm:
         *,
         approve: bool,
         note: str = "",
+        signed_approval: dict[str, Any] | None = None,
     ) -> ApprovalItem:
         decided = self.approvals.decide(
             approval_id, ActorType.OWNER, approve=approve, note=note
@@ -170,27 +218,59 @@ class TradingFirm:
         if not approve or decided.kind != "order" or decided.order is None:
             return decided
 
-        # Execute approved order strictly through the deterministic OrderGate
+        dom_order = to_domain_order(decided.order)
+        now = self.control_plane.clock.now_utc()
+        if signed_approval is not None:
+            approved = parse_signed_approval(signed_approval, dom_order)
+        elif self._owner_handle.approval_signer is not None:
+            # Explicit local paper-dev convenience ONLY when no external owner public key is set.
+            approved = self._owner_handle.approval_signer.sign_approval(
+                approval_id=approval_id,
+                order=dom_order,
+                owner_id=self._owner_handle.actor.identity.actor_id,
+                approved_at=now,
+                valid_from=now,
+                expires_at=now + timedelta(minutes=15),
+                mode=self.control_plane.mode,
+                account=self.control_plane.account_id,
+            )
+        else:
+            raise PermissionError(
+                "Owner-signed Ed25519 approval envelope is required (server holds public key only)."
+            )
+
+        # Ensure reconciliation is fresh for the latest known positions before checking gate
+        snap = self.order_gate.get_snapshot()
+        expected = {p.symbol: p.quantity for p in snap.positions if p.quantity != 0}
+        self.control_plane.reconciliation.set_expected_positions(expected)
+        self.order_gate.reconcile()
+
         _, latest_prices = self.data_store.get_latest_prices()
-        gate_check = self.order_gate.validate(
-            decided.order, owner_approved=True, latest_prices=latest_prices
-        )
+        dec_prices = to_decimal_prices(latest_prices)
+        gate_check = self.order_gate.validate(approved, latest_prices=dec_prices)
         if not gate_check.allowed:
             return self.approvals.mark_execution_outcome(
                 approval_id,
                 status="BLOCKED",
-                gate_result=gate_check,
+                gate_result=to_schema_check_result(gate_check),
                 note="; ".join(gate_check.reasons),
             )
-        fill = self.order_gate.execute(
-            decided.order, owner_approved=True, latest_prices=latest_prices
-        )
+        try:
+            fill = self.order_gate.execute(approved, latest_prices=dec_prices)
+        except OrderRejectedError as exc:
+            return self.approvals.mark_execution_outcome(
+                approval_id,
+                status="BLOCKED",
+                gate_result=to_schema_check_result(exc.result),
+                note="; ".join(exc.result.reasons),
+            )
+        schema_fill = to_schema_fill(fill)
         return self.approvals.mark_execution_outcome(
             approval_id,
             status="EXECUTED",
-            gate_result=gate_check,
-            fill=fill,
-            note=note or f"Filled {fill.quantity} @ INR {fill.fill_price:,.2f}",
+            gate_result=to_schema_check_result(gate_check),
+            fill=schema_fill,
+            note=note or f"Filled {schema_fill.quantity} @ INR {schema_fill.fill_price:,.2f}",
         )
 
     # ---- Full Firm Operations ----
@@ -201,11 +281,10 @@ class TradingFirm:
         veto_symbols: set[str] | None = None,
         in_sample_only: bool = False,
     ) -> BacktestReport:
-        from trading_firm.adapters.clock import SystemClock
         from trading_firm.adapters.holdout_sqlite import SqliteHoldoutRegistry
         from trading_firm.domain.holdout import build_holdout_split, build_strategy_version
 
-        clk = SystemClock()
+        clk = self.control_plane.clock
         close_df = self.data_store.get_close_matrix()
         membership_df = self.data_store.get_membership_df()
         benchmark = self.data_store.get_benchmark()
@@ -234,7 +313,6 @@ class TradingFirm:
         report.holdout_status = status.value
         report.holdout_contaminated = status.value == "BURNED_LINEAGE"
         if not in_sample_only:
-            # Record sealed evaluation metadata once per version without silently overwriting existing seal
             ver = build_strategy_version(
                 lineage_family_id=self.config.strategy.name,
                 code_hash="slice_a_v1",
@@ -272,10 +350,13 @@ class TradingFirm:
         proposed_approvals: list[ApprovalItem] = []
 
         self.audit_log.append(
-            ActorType.OWNER,
-            "firm_cycle_requested",
-            {"goal": goal, "mode": self.config.firm.mode},
-            run_id=run_id,
+            DomainEvent(
+                event_type="firm_cycle_requested",
+                actor_id="owner",
+                actor_role=ActorRole.OWNER,
+                payload={"goal": goal, "mode": self.config.firm.mode},
+                run_id=run_id,
+            )
         )
 
         # Hard check: Kill Switch sits ABOVE CEO
@@ -298,7 +379,7 @@ class TradingFirm:
             res = FirmCycleResult(
                 run_id=run_id,
                 goal=goal,
-                finished_at=datetime.now(UTC),
+                finished_at=self.control_plane.clock.now_utc(),
                 status="BLOCKED_KILL_SWITCH",
                 kill_switch_armed=True,
                 escalations=[str(exc)],
@@ -309,6 +390,7 @@ class TradingFirm:
             return res
 
         latest_date, latest_prices = self.data_store.get_latest_prices()
+        dec_prices = to_decimal_prices(latest_prices)
         announcements = self.data_store.get_announcements()
         data_summary = self.data_store.summary()
 
@@ -345,11 +427,14 @@ class TradingFirm:
                 if san.is_suspicious:
                     injection_warnings.append(f"{a['symbol']}: {', '.join(san.flagged_patterns)}")
                     self.audit_log.append(
-                        ActorType.CONTROL_LAYER,
-                        "prompt_injection_flagged",
-                        {"symbol": a["symbol"], "patterns": san.flagged_patterns, "source": a["source"]},
-                        run_id=run_id,
-                        severity="WARNING",
+                        DomainEvent(
+                            event_type="prompt_injection_flagged",
+                            actor_id="control_layer",
+                            actor_role=ActorRole.CONTROL_LAYER,
+                            payload={"symbol": a["symbol"], "patterns": san.flagged_patterns, "source": a["source"]},
+                            run_id=run_id,
+                            severity="WARNING",
+                        )
                     )
                 if a["veto"]:
                     veto_symbols.append(a["symbol"])
@@ -469,8 +554,11 @@ class TradingFirm:
             tester_fn=backtest_tester,
             checklist_fn=backtest_checklist,
         )
-        bt_report = self.last_backtest
-
+        bt_report = (
+            BacktestReport.model_validate(backtest_res.deliverable["report"])
+            if backtest_res.deliverable.get("report")
+            else None
+        )
         if backtest_res.final_status != GateStatus.APPROVED or bt_report is None:
             escalations.append(backtest_res.escalation_reason)
             self.approvals.enqueue(
@@ -486,12 +574,11 @@ class TradingFirm:
 
         # ---------- DEPARTMENT 3: EXECUTION ----------
         def execution_dev(round_num: int, feedback: str, ctx: dict[str, Any]) -> dict[str, Any]:
-            snap = self.order_gate.get_portfolio_snapshot(latest_prices)
-            equity = snap.equity_inr
+            snap = self.order_gate.get_snapshot(dec_prices)
+            equity = float(snap.equity_inr)
             held_qty = {p.symbol: p.quantity for p in snap.positions}
             target_weights = bt_report.latest_target_weights
-            # Cap order count cleanly so demo approval queue stays focused and within daily order cap
-            now_utc = datetime.now(UTC)
+            now_utc = self.control_plane.clock.now_utc()
             orders: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
             veto_note = f" (vetoed: {', '.join(bt_report.vetoed_symbols)})" if bt_report.vetoed_symbols else ""
@@ -505,7 +592,6 @@ class TradingFirm:
                 delta = target_shares - held_qty.get(sym, 0)
                 if delta <= 0:
                     continue
-                # Conservative 5% stop ensures risk per trade <= 0.5% of equity
                 stop_px = round(px * 0.95, 2)
                 idem = f"{bt_report.latest_date}_{sym}_BUY_{delta}"
                 if idem in seen_keys:
@@ -544,20 +630,24 @@ class TradingFirm:
             seen: set[str] = set()
             dup_ok = True
             gate_reasons: list[str] = []
+            # Update reconciliation baseline & verify before pre-screening orders
+            self.control_plane.reconciliation.set_expected_positions(deliv.get("expected_positions", {}))
+            rec_ok, mismatches = self.order_gate.reconcile()
+
             for o_raw in orders_raw:
                 o = OrderRequest.model_validate(o_raw)
                 if o.idempotency_key in seen:
                     dup_ok = False
                 seen.add(o.idempotency_key)
-                # Pre-screen with owner_approved=True purely to verify deterministic risk limits
-                chk = self.order_gate.validate(
-                    o, owner_approved=True, latest_prices=latest_prices, auto_trip_on_breach=False
-                )
-                if not chk.allowed:
+                # Pre-screen risk checks WITHOUT fabricating an owner approval signature!
+                chk = self.order_gate.validate(self._unsigned_preview_approval(o), latest_prices=dec_prices)
+                non_approval_failures = [
+                    oc for oc in chk.outcomes if not oc.passed and oc.rule_id != AutoTripRuleId.APPROVAL_INVALID
+                ]
+                if non_approval_failures:
                     gate_ok = False
-                    gate_reasons.extend(chk.reasons)
+                    gate_reasons.extend(oc.reason for oc in non_approval_failures if oc.reason)
 
-            rec_ok, mismatches = self.order_gate.reconcile(deliv.get("expected_positions", {}))
             ks_ok = not self.kill_switch.is_armed()
             checks = [
                 ("kill_switch_disarmed", ks_ok),
@@ -607,16 +697,14 @@ class TradingFirm:
         # Route every approved order proposal to the Owner Approval Screen (NO auto-execution!)
         for o_raw in execution_res.deliverable.get("orders", []):
             order = OrderRequest.model_validate(o_raw)
-            pre = self.order_gate.validate(
-                order, owner_approved=True, latest_prices=latest_prices, auto_trip_on_breach=False
-            )
+            pre = self.order_gate.validate(self._unsigned_preview_approval(order), latest_prices=dec_prices)
             item = self.approvals.enqueue(
                 kind="order",
                 title=f"{order.side.value} {order.quantity} {order.symbol} @ INR {order.limit_price:,.2f}",
                 reason=order.reason,
                 order=order,
                 sources=order.sources,
-                gate_result=pre,
+                gate_result=to_schema_check_result(pre),
                 run_id=run_id,
             )
             proposed_approvals.append(item)
@@ -670,7 +758,7 @@ class TradingFirm:
         result = FirmCycleResult(
             run_id=run_id,
             goal=goal,
-            finished_at=datetime.now(UTC),
+            finished_at=self.control_plane.clock.now_utc(),
             status=status,
             kill_switch_armed=self.kill_switch.is_armed(),
             research=research,
@@ -687,35 +775,46 @@ class TradingFirm:
         self.last_cycle = result
         self._save_snapshot("last_cycle", result.model_dump_json())
         self.audit_log.append(
-            ActorType.CEO,
-            "firm_cycle_completed",
-            {
-                "status": status,
-                "proposed_orders": len(approvals),
-                "escalations": len(escalations),
-                "total_cost_usd": result.total_cost_usd,
-                "total_tokens": result.total_tokens,
-            },
-            run_id=run_id,
+            DomainEvent(
+                event_type="firm_cycle_completed",
+                actor_id="ceo",
+                actor_role=ActorRole.CEO,
+                payload={
+                    "status": status,
+                    "proposed_orders": len(approvals),
+                    "escalations": len(escalations),
+                    "total_cost_usd": result.total_cost_usd,
+                    "total_tokens": result.total_tokens,
+                },
+                run_id=run_id,
+            )
         )
         return result
 
     def get_status(self) -> dict[str, Any]:
         _, latest_prices = self.data_store.get_latest_prices()
-        portfolio: PortfolioSnapshot = self.order_gate.get_portfolio_snapshot(latest_prices)
-        audit_ok, audit_count, audit_msg = self.audit_log.verify_integrity()
+        portfolio: PortfolioSnapshot = to_schema_snapshot(
+            self.order_gate.get_snapshot(to_decimal_prices(latest_prices))
+        )
+        integrity = self.audit_log.verify_integrity()
         return {
             "firm_name": self.config.firm.name,
             "mode": self.config.firm.mode,
+            "account_id": self.control_plane.account_id,
             "universe": self.config.firm.universe,
-            "kill_switch": self.kill_switch.get_state().model_dump(mode="json"),
+            "kill_switch": to_schema_kill_state(self.kill_switch.get_state()).model_dump(mode="json"),
             "portfolio": portfolio.model_dump(mode="json"),
             "budgets": self.budgets.snapshot(),
             "risk_limits": self.config.risk_limits.model_dump(mode="json"),
-            "strategy": self.config.strategy.model_dump(),
+            "strategy": self.config.strategy.model_dump(mode="json"),
             "models": self.config.models.model_dump(),
             "pending_approvals_count": len(self.approvals.list_items(status="PENDING")),
-            "audit_integrity": {"ok": audit_ok, "count": audit_count, "detail": audit_msg},
+            "audit_integrity": {
+                "ok": integrity.ok,
+                "count": integrity.entry_count,
+                "anchored_seq": integrity.anchored_seq,
+                "detail": integrity.detail,
+            },
             "data_summary": self.data_store.summary(),
             "specs": self.specs.summary(),
         }

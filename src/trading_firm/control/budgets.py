@@ -7,8 +7,8 @@ import time
 from datetime import UTC, datetime
 
 from trading_firm.config import GovernanceConfig
-from trading_firm.control.audit_log import AuditLog
-from trading_firm.models.schemas import ActorType
+from trading_firm.domain.types import ActorRole, DomainEvent
+from trading_firm.ports.audit import AuditLogPort
 
 
 class BudgetExceededError(RuntimeError):
@@ -16,7 +16,7 @@ class BudgetExceededError(RuntimeError):
 
 
 class BudgetTracker:
-    def __init__(self, config: GovernanceConfig, audit_log: AuditLog) -> None:
+    def __init__(self, config: GovernanceConfig, audit_log: AuditLogPort) -> None:
         self.config = config
         self.audit_log = audit_log
         self._lock = threading.Lock()
@@ -36,15 +36,18 @@ class BudgetTracker:
             self._roll_day_if_needed()
             if self._daily_spend_usd >= self.config.daily_llm_spend_cap_usd:
                 self.audit_log.append(
-                    ActorType.CONTROL_LAYER,
-                    "budget_exceeded",
-                    {
-                        "scope": "daily_spend_usd",
-                        "spent": round(self._daily_spend_usd, 6),
-                        "cap": self.config.daily_llm_spend_cap_usd,
-                    },
-                    run_id=run_id,
-                    severity="WARNING",
+                    DomainEvent(
+                        event_type="budget_exceeded",
+                        actor_id=ActorRole.CONTROL_LAYER.value,
+                        actor_role=ActorRole.CONTROL_LAYER,
+                        payload={
+                            "scope": "daily_spend_usd",
+                            "spent": round(self._daily_spend_usd, 6),
+                            "cap": self.config.daily_llm_spend_cap_usd,
+                        },
+                        run_id=run_id,
+                        severity="WARNING",
+                    )
                 )
                 raise BudgetExceededError(
                     f"Daily LLM spend cap reached: ${self._daily_spend_usd:.4f} >= ${self.config.daily_llm_spend_cap_usd:.2f}"

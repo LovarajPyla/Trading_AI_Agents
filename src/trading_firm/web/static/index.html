@@ -240,10 +240,10 @@
         Equity Curve vs NIFTY 100 Benchmark (After Full Indian Costs)
         <span class="btn-group">
           <span id="btBadges"></span>
-          <button class="btn-primary" onclick="runBacktest()">Re-run Backtest</button>
+          <button class="btn-primary" onclick="runInSampleBacktest()">Re-run In-Sample Only</button>
         </span>
       </h3>
-      <div id="chartContainer" class="chart-wrap"><div class="empty">Run a backtest or firm cycle to render the reproducible equity curve and unseen holdout split.</div></div>
+      <div id="chartContainer" class="chart-wrap"><div class="empty">Run an in-sample backtest or firm cycle to render the reproducible equity curve and sealed holdout split.</div></div>
     </div>
     <div id="btMetricsGrid" class="grid kpi-grid"></div>
   </section>
@@ -434,20 +434,31 @@ function renderCycle(cycle) {
 
 function renderBacktest(bt) {
   if (!bt) return;
+  const hStatus = bt.holdout_status || 'SEALED_UNUSED';
+  const hBadgeCls = bt.holdout_contaminated ? 'badge-red' : (hStatus === 'SEALED_USED' ? 'badge-amber' : 'badge-green');
   $('btBadges').innerHTML = [
-    ['Determinism', bt.determinism_passed],
-    ['Future-Invariant', bt.future_invariance_passed],
-    ['PIT Universe', bt.pit_membership_used],
-  ].map(([k, ok]) => `<span class="badge ${ok?'badge-green':'badge-red'}">${k}: ${ok?'PASS':'FAIL'}</span>`).join(' ');
+    ['Determinism', bt.determinism_passed, bt.determinism_passed ? 'badge-green' : 'badge-red'],
+    ['Future-Invariant', bt.future_invariance_passed, bt.future_invariance_passed ? 'badge-green' : 'badge-red'],
+    ['PIT Universe', bt.pit_membership_used, bt.pit_membership_used ? 'badge-green' : 'badge-red'],
+  ].map(([k, ok, cls]) => `<span class="badge ${cls}">${k}: ${ok?'PASS':'FAIL'}</span>`).join(' ')
+    + ` <span class="badge ${hBadgeCls}">Holdout: ${esc(hStatus)}</span>`;
 
   const f = bt.full_period, ins = bt.in_sample, h = bt.unseen_holdout, nv = bt.no_veto_comparison;
+  const affected = (bt.vetoed_symbols || []).join(', ') || 'none';
+  const vetoSub = nv
+    ? `With veto ${f.total_return_pct.toFixed(2)}% vs No-veto ${nv.total_return_pct.toFixed(2)}% · ${esc(affected)}`
+    : `Affected: ${esc(affected)}`;
+  const holdVal = bt.in_sample_only ? 'SEALED' : `${h.total_return_pct>=0?'+':''}${h.total_return_pct.toFixed(2)}%`;
+  const holdSub = bt.in_sample_only
+    ? `In-sample ceiling < ${esc(bt.holdout_start || 'cutoff')} (HoldoutGuard active)`
+    : `Bench ${h.benchmark_return_pct.toFixed(2)}% · ${h.start_date} → ${h.end_date} · Vetoed: ${h.vetoed_signals}`;
   $('btMetricsGrid').innerHTML = [
     ['Full Period Return', `${f.total_return_pct>=0?'+':''}${f.total_return_pct.toFixed(2)}%`, `Bench ${f.benchmark_return_pct.toFixed(2)}% · Sharpe ${f.sharpe_ratio.toFixed(2)}`],
-    ['Unseen Holdout', `${h.total_return_pct>=0?'+':''}${h.total_return_pct.toFixed(2)}%`, `Bench ${h.benchmark_return_pct.toFixed(2)}% · ${h.start_date} → ${h.end_date}`],
-    ['In-Sample Return', `${ins.total_return_pct>=0?'+':''}${ins.total_return_pct.toFixed(2)}%`, `Sharpe ${ins.sharpe_ratio.toFixed(2)} · Max DD ${ins.max_drawdown_pct.toFixed(2)}%`],
+    ['Unseen Holdout', holdVal, holdSub],
+    ['In-Sample Return', `${ins.total_return_pct>=0?'+':''}${ins.total_return_pct.toFixed(2)}%`, `Sharpe ${ins.sharpe_ratio.toFixed(2)} · Max DD ${ins.max_drawdown_pct.toFixed(2)}% · Vetoed: ${ins.vetoed_signals}`],
     ['Max Drawdown', `${f.max_drawdown_pct.toFixed(2)}%`, `Bench DD ${f.benchmark_max_drawdown_pct.toFixed(2)}%`],
     ['Indian Costs Paid', fmtInr(f.total_costs_inr), `${f.total_trades} trades · ${f.avg_turnover_pct.toFixed(1)}% avg TO`],
-    ['AI Veto Effect', `${bt.vetoed_symbols.length} vetoed`, nv ? `No-veto: ${nv.total_return_pct.toFixed(2)}%` : 'EWMA vol ' + bt.latest_ewma_vol_pct.toFixed(1) + '%'],
+    ['AI Veto Effect', `${f.vetoed_signals} vetoed`, vetoSub],
   ].map(([l, v, s]) => `<div class="card"><div class="kpi-label">${l}</div><div class="kpi-value">${v}</div><div class="kpi-sub">${s}</div></div>`).join('');
 
   // Render clean inline SVG equity curve
@@ -585,15 +596,19 @@ async function runFirmCycle() {
   }
 }
 
-async function runBacktest() {
+async function runInSampleBacktest() {
   try {
-    const rep = await api('/api/backtest/run', { method: 'POST' });
+    const rep = await api('/api/backtest/in-sample', { method: 'POST' });
     renderBacktest(rep);
     switchTab('backtest');
-    toast(`Backtest complete (checksum ${rep.checksum})`);
+    toast(`In-sample backtest complete (holdout sealed < ${rep.holdout_start})`);
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+async function runBacktest() {
+  return runInSampleBacktest();
 }
 
 async function decideApproval(id, approve) {

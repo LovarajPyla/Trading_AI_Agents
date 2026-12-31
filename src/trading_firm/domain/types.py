@@ -7,12 +7,73 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Any
 
 # Monotonic clock reading (seconds); never used for prices, quantities, money, or rates.
 MonotonicSeconds = float
+
+
+class CurrencyMismatchError(ValueError):
+    """Raised on arithmetic or comparison between Money values of different currencies."""
+
+
+@dataclass(frozen=True)
+class Money:
+    """Currency-tagged exact Decimal monetary value object (multi-market safe)."""
+
+    amount: Decimal
+    currency: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.amount, Decimal):
+            raise ValueError(f"Money.amount must be Decimal, got {type(self.amount).__name__}")
+        if len(self.currency) != 3 or not self.currency.isalpha() or not self.currency.isupper():
+            raise ValueError(f"Currency '{self.currency}' must be a 3-letter uppercase ISO 4217 code")
+
+    def _check_currency(self, other: Money) -> None:
+        if self.currency != other.currency:
+            raise CurrencyMismatchError(
+                f"Cannot combine {self.currency} and {other.currency} without explicit FxRatePort conversion"
+            )
+
+    def __add__(self, other: Money) -> Money:
+        self._check_currency(other)
+        return Money(self.amount + other.amount, self.currency)
+
+    def __sub__(self, other: Money) -> Money:
+        self._check_currency(other)
+        return Money(self.amount - other.amount, self.currency)
+
+    def __mul__(self, factor: Decimal | int) -> Money:
+        return Money(self.amount * Decimal(factor), self.currency)
+
+    def __lt__(self, other: Money) -> bool:
+        self._check_currency(other)
+        return self.amount < other.amount
+
+    def __le__(self, other: Money) -> bool:
+        self._check_currency(other)
+        return self.amount <= other.amount
+
+    def __gt__(self, other: Money) -> bool:
+        self._check_currency(other)
+        return self.amount > other.amount
+
+    def __ge__(self, other: Money) -> bool:
+        self._check_currency(other)
+        return self.amount >= other.amount
+
+    def quantize_minor(self, quantum: Decimal = Decimal("0.01")) -> Money:
+        return Money(self.amount.quantize(quantum, rounding=ROUND_HALF_UP), self.currency)
+
+    def convert_to(
+        self, target_currency: str, *, fx_rate: Decimal, quantum: Decimal = Decimal("0.01")
+    ) -> Money:
+        if fx_rate <= Decimal("0"):
+            raise ValueError("fx_rate must be positive")
+        return Money(self.amount * fx_rate, target_currency).quantize_minor(quantum)
 
 
 class ActorRole(StrEnum):

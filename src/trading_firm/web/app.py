@@ -79,9 +79,14 @@ def create_app(firm: TradingFirm | None = None) -> FastAPI:
             return {"cycle": None}
         return {"cycle": instance.last_cycle.model_dump(mode="json")}
 
-    @application.post("/api/backtest/run")
+    @application.post("/api/backtest/in-sample")
+    def run_in_sample_backtest() -> dict[str, Any]:
+        rep = instance.run_backtest(in_sample_only=True)
+        return rep.model_dump(mode="json")
+
+    @application.post("/api/backtest/run", dependencies=[Depends(_verify_owner_token)])
     def run_backtest() -> dict[str, Any]:
-        rep = instance.run_backtest()
+        rep = instance.run_backtest(in_sample_only=False)
         return rep.model_dump(mode="json")
 
     @application.get("/api/backtest/latest")

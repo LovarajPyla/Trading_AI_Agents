@@ -1,20 +1,33 @@
-"""Reproducible point-in-time backtester with full Indian costs, unseen holdout, and future-invariance test."""
+"""Reproducible point-in-time backtester with exact Decimal accounting, single-source-of-truth veto reporting,
+dated CostSchedule reuse, HoldoutGuard enforcement, and ClockPort determinism.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from trading_firm.adapters.clock import SystemClock
 from trading_firm.config import CostModelConfig, StrategyConfig
-from trading_firm.models.schemas import BacktestMetrics, BacktestReport, OrderSide
+from trading_firm.domain.costs import compute_india_equity_costs_decimal, resolve_cost_schedule
+from trading_firm.domain.holdout import HoldoutGuard, build_holdout_split
+from trading_firm.domain.types import CostSchedule, OrderSide
+from trading_firm.models.schemas import BacktestMetrics, BacktestReport
+from trading_firm.ports.clock import ClockPort
 from trading_firm.strategy.costs import compute_india_equity_costs
 from trading_firm.strategy.momentum import apply_no_trade_band, compute_momentum_target_weights
 from trading_firm.strategy.regime import compute_ewma_annualized_vol
+
+_ZERO = Decimal("0")
+_Q2 = Decimal("0.01")
+_MIN_TRADE_INR = Decimal("100.00")
 
 
 def _is_month_rebalance(dates: list[str], i: int) -> bool:
@@ -23,24 +36,43 @@ def _is_month_rebalance(dates: list[str], i: int) -> bool:
     return dates[i][:7] != dates[i - 1][:7]
 
 
+def _quantize_inr(val: Decimal) -> Decimal:
+    return val.quantize(_Q2, rounding=ROUND_HALF_UP)
+
+
+def _trade_all_in_cost(
+    notional: Decimal,
+    side: OrderSide,
+    trade_date_str: str,
+    cost_cfg: CostModelConfig,
+    cost_schedules: tuple[CostSchedule, ...] | None,
+) -> Decimal:
+    if cost_schedules:
+        sched = resolve_cost_schedule(date.fromisoformat(trade_date_str), cost_schedules)
+        return compute_india_equity_costs_decimal(notional, side, sched).total_all_in
+    cb = compute_india_equity_costs(float(notional), side, cost_cfg)
+    return Decimal(str(cb.total_all_in))
+
+
 def _metrics_from_curve(
     equity: pd.Series,
     bench: pd.Series,
     exposures: pd.Series,
     *,
-    initial_capital: float,
-    total_costs: float,
+    initial_capital: Decimal,
+    total_costs: Decimal,
     total_trades: int,
     turnovers: list[float],
     vetoed_signals: int,
 ) -> BacktestMetrics:
     if len(equity) < 2:
         d = str(equity.index[0]) if len(equity) else ""
+        cap = float(_quantize_inr(initial_capital))
         return BacktestMetrics(
             start_date=d,
             end_date=d,
-            initial_capital_inr=initial_capital,
-            final_equity_inr=initial_capital,
+            initial_capital_inr=cap,
+            final_equity_inr=cap,
             total_return_pct=0.0,
             cagr_pct=0.0,
             annualized_vol_pct=0.0,
@@ -55,7 +87,7 @@ def _metrics_from_curve(
             total_trades=0,
             avg_turnover_pct=0.0,
             avg_exposure_pct=0.0,
-            vetoed_signals=0,
+            vetoed_signals=vetoed_signals,
         )
 
     eq = equity.to_numpy(dtype=float)
@@ -101,7 +133,7 @@ def _metrics_from_curve(
         benchmark_sharpe=round(bn_sharpe, 2),
         benchmark_max_drawdown_pct=round(bn_max_dd, 2),
         excess_return_pct=round(tot_ret - bn_ret, 2),
-        total_costs_inr=round(total_costs, 2),
+        total_costs_inr=float(_quantize_inr(total_costs)),
         total_trades=total_trades,
         avg_turnover_pct=round(float(np.mean(turnovers)) * 100.0, 2) if turnovers else 0.0,
         avg_exposure_pct=round(float(exposures.mean()) * 100.0, 2) if len(exposures) else 0.0,
@@ -116,9 +148,11 @@ def _simulate(
     strategy_cfg: StrategyConfig,
     cost_cfg: CostModelConfig,
     *,
-    initial_capital_inr: float,
-    max_position_pct: float = 10.0,
+    initial_capital_inr: Decimal,
+    max_position_pct: Decimal = Decimal("10.0"),
     veto_symbols: set[str] | None = None,
+    cost_schedules: tuple[CostSchedule, ...] | None = None,
+    holdout_start: date | None = None,
 ) -> dict[str, Any]:
     dates = list(close_df.index)
     bench_aligned = benchmark.reindex(dates).ffill().bfill()
@@ -129,20 +163,28 @@ def _simulate(
     if len(dates) <= warmup + 5:
         raise ValueError(f"Insufficient price history ({len(dates)} days) for warmup ({warmup} days).")
 
-    cash = float(initial_capital_inr)
-    shares: dict[str, float] = {}
+    if holdout_start is not None:
+        cutoff_iso = holdout_start.isoformat()
+        holdout_idx = next((idx for idx, d in enumerate(dates) if d >= cutoff_iso), len(dates))
+        cost_split_idx = max(warmup + 2, holdout_idx)
+    else:
+        cost_split_idx = warmup + int((len(dates) - warmup) * (1.0 - strategy_cfg.holdout_split_ratio))
+
+    cash = _quantize_inr(initial_capital_inr)
+    shares: dict[str, Decimal] = {}
     equity_rows: list[dict[str, Any]] = []
     signals_history: dict[str, dict[str, float]] = {}
-    total_costs = 0.0
+    total_costs = _ZERO
     total_trades = 0
     turnovers: list[float] = []
-    vetoed_total = 0
     latest_weights: dict[str, float] = {}
-    latest_vetoed: list[str] = []
 
-    cost_split_idx = warmup + int((len(dates) - warmup) * (1.0 - strategy_cfg.holdout_split_ratio))
-    in_sample_costs = 0.0
-    holdout_costs = 0.0
+    vetoed_trades: list[dict[str, Any]] = []
+    in_sample_vetoes = 0
+    holdout_vetoes = 0
+
+    in_sample_costs = _ZERO
+    holdout_costs = _ZERO
     in_sample_trades = 0
     holdout_trades = 0
     in_sample_turnovers: list[float] = []
@@ -150,19 +192,22 @@ def _simulate(
 
     for i in range(warmup, len(dates)):
         d = dates[i]
+        segment = "in_sample" if i < cost_split_idx else "unseen_holdout"
         row_px = close_df.iloc[i]
 
-        # Mark portfolio to market at close of day i
-        holdings_val = sum(qty * float(row_px[sym]) for sym, qty in shares.items() if not pd.isna(row_px[sym]))
+        holdings_val = _ZERO
+        for sym, qty in shares.items():
+            raw_px = row_px[sym]
+            if not pd.isna(raw_px):
+                holdings_val += qty * Decimal(str(raw_px))
         equity = cash + holdings_val
 
         if _is_month_rebalance(dates, i) or i == warmup:
-            # Strictly use prices <= day i
             close_upto_t = close_df.iloc[: i + 1]
             cur_weights = {
-                sym: (qty * float(row_px[sym]) / equity)
+                sym: float((qty * Decimal(str(row_px[sym]))) / equity)
                 for sym, qty in shares.items()
-                if equity > 0 and not pd.isna(row_px[sym])
+                if equity > _ZERO and not pd.isna(row_px[sym])
             }
             raw_targets, vetoed_hit = compute_momentum_target_weights(
                 close_upto_t,
@@ -173,67 +218,91 @@ def _simulate(
                 veto_symbols=veto_symbols,
                 max_position_pct=max_position_pct,
             )
-            vetoed_total += len(vetoed_hit)
-            latest_vetoed = vetoed_hit
+            if vetoed_hit:
+                if segment == "in_sample":
+                    in_sample_vetoes += len(vetoed_hit)
+                else:
+                    holdout_vetoes += len(vetoed_hit)
+                for sym in vetoed_hit:
+                    vetoed_trades.append(
+                        {
+                            "date": d,
+                            "symbol": sym,
+                            "segment": segment,
+                            "reason": "adverse_sentiment_veto",
+                        }
+                    )
+
             targets = apply_no_trade_band(cur_weights, raw_targets, strategy_cfg.no_trade_band_pct)
             signals_history[d] = dict(targets)
             latest_weights = dict(targets)
 
-            # Rebalance portfolio with full Indian equity transaction costs + slippage
-            day_turnover_inr = 0.0
-            day_costs = 0.0
+            day_turnover_inr = _ZERO
+            day_costs = _ZERO
             day_trades = 0
-
             all_syms = sorted(set(shares) | set(targets))
-            # Execute sells first to free cash
+
+            # Execute sells first to free cash (exact Decimal accounting)
             for sym in all_syms:
-                px = float(row_px.get(sym, np.nan))
-                if pd.isna(px) or px <= 0:
+                raw_px = row_px.get(sym, np.nan)
+                if pd.isna(raw_px):
                     continue
-                cur_val = shares.get(sym, 0.0) * px
-                tgt_val = targets.get(sym, 0.0) * equity
+                px = Decimal(str(raw_px))
+                if px <= _ZERO:
+                    continue
+                cur_val = shares.get(sym, _ZERO) * px
+                tgt_val = Decimal(str(targets.get(sym, 0.0))) * equity
                 diff = tgt_val - cur_val
-                if diff < -100.0:
+                if diff < -_MIN_TRADE_INR:
                     sell_val = min(abs(diff), cur_val)
-                    cb = compute_india_equity_costs(sell_val, OrderSide.SELL, cost_cfg)
-                    shares[sym] = max(0.0, shares.get(sym, 0.0) - sell_val / px)
-                    if shares[sym] < 1e-6:
+                    all_in = _trade_all_in_cost(sell_val, OrderSide.SELL, d, cost_cfg, cost_schedules)
+                    rem = max(_ZERO, shares.get(sym, _ZERO) - (sell_val / px))
+                    if rem < Decimal("0.000001"):
                         shares.pop(sym, None)
-                    cash += sell_val - cb.total_all_in
-                    day_costs += cb.total_all_in
+                    else:
+                        shares[sym] = rem
+                    cash = _quantize_inr(cash + sell_val - all_in)
+                    day_costs += all_in
                     day_turnover_inr += sell_val
                     day_trades += 1
 
             for sym in all_syms:
-                px = float(row_px.get(sym, np.nan))
-                if pd.isna(px) or px <= 0:
+                raw_px = row_px.get(sym, np.nan)
+                if pd.isna(raw_px):
                     continue
-                cur_val = shares.get(sym, 0.0) * px
-                tgt_val = targets.get(sym, 0.0) * equity
+                px = Decimal(str(raw_px))
+                if px <= _ZERO:
+                    continue
+                cur_val = shares.get(sym, _ZERO) * px
+                tgt_val = Decimal(str(targets.get(sym, 0.0))) * equity
                 diff = tgt_val - cur_val
-                if diff > 100.0:
-                    buy_val = min(diff, max(0.0, cash / (1.0 + 0.005)))
-                    if buy_val < 100.0:
+                if diff > _MIN_TRADE_INR:
+                    buy_val = min(diff, max(_ZERO, cash / Decimal("1.005")))
+                    if buy_val < _MIN_TRADE_INR:
                         continue
-                    cb = compute_india_equity_costs(buy_val, OrderSide.BUY, cost_cfg)
-                    if buy_val + cb.total_all_in > cash:
-                        buy_val = max(0.0, cash - cb.total_all_in)
-                        if buy_val < 100.0:
+                    all_in = _trade_all_in_cost(buy_val, OrderSide.BUY, d, cost_cfg, cost_schedules)
+                    if buy_val + all_in > cash:
+                        buy_val = max(_ZERO, cash - all_in)
+                        if buy_val < _MIN_TRADE_INR:
                             continue
-                        cb = compute_india_equity_costs(buy_val, OrderSide.BUY, cost_cfg)
-                    shares[sym] = shares.get(sym, 0.0) + buy_val / px
-                    cash -= buy_val + cb.total_all_in
-                    day_costs += cb.total_all_in
+                        all_in = _trade_all_in_cost(buy_val, OrderSide.BUY, d, cost_cfg, cost_schedules)
+                    shares[sym] = shares.get(sym, _ZERO) + (buy_val / px)
+                    cash = _quantize_inr(cash - buy_val - all_in)
+                    day_costs += all_in
                     day_turnover_inr += buy_val
                     day_trades += 1
 
-            holdings_val = sum(qty * float(row_px[sym]) for sym, qty in shares.items() if not pd.isna(row_px[sym]))
+            holdings_val = _ZERO
+            for sym, qty in shares.items():
+                raw_px = row_px[sym]
+                if not pd.isna(raw_px):
+                    holdings_val += qty * Decimal(str(raw_px))
             equity = cash + holdings_val
-            to_ratio = (day_turnover_inr / equity) if equity > 0 else 0.0
+            to_ratio = float(day_turnover_inr / equity) if equity > _ZERO else 0.0
             total_costs += day_costs
             total_trades += day_trades
             turnovers.append(to_ratio)
-            if i < cost_split_idx:
+            if segment == "in_sample":
                 in_sample_costs += day_costs
                 in_sample_trades += day_trades
                 in_sample_turnovers.append(to_ratio)
@@ -242,23 +311,23 @@ def _simulate(
                 holdout_trades += day_trades
                 holdout_turnovers.append(to_ratio)
 
-        exposure = (holdings_val / equity) if equity > 0 else 0.0
-        bench_norm = float(bench_aligned.iloc[i]) / float(bench_aligned.iloc[warmup]) * initial_capital_inr
+        exposure = float(holdings_val / equity) if equity > _ZERO else 0.0
+        bench_norm = float(bench_aligned.iloc[i]) / float(bench_aligned.iloc[warmup]) * float(initial_capital_inr)
         equity_rows.append(
             {
                 "date": d,
-                "equity": round(equity, 2),
+                "equity": float(_quantize_inr(equity)),
                 "benchmark": round(bench_norm, 2),
                 "exposure_pct": round(exposure * 100.0, 2),
                 "ewma_vol_pct": round(float(ewma_vol.iloc[i]) * 100.0, 2),
-                "segment": "in_sample" if i < cost_split_idx else "unseen_holdout",
+                "segment": segment,
             }
         )
 
     eq_s = pd.Series([r["equity"] for r in equity_rows], index=[r["date"] for r in equity_rows])
     bn_s = pd.Series([r["benchmark"] for r in equity_rows], index=[r["date"] for r in equity_rows])
     ex_s = pd.Series([r["exposure_pct"] / 100.0 for r in equity_rows], index=[r["date"] for r in equity_rows])
-    is_len = max(2, cost_split_idx - warmup)
+    is_len = max(2, min(len(eq_s), cost_split_idx - warmup))
 
     full_metrics = _metrics_from_curve(
         eq_s, bn_s, ex_s,
@@ -266,23 +335,23 @@ def _simulate(
         total_costs=total_costs,
         total_trades=total_trades,
         turnovers=turnovers,
-        vetoed_signals=vetoed_total,
+        vetoed_signals=in_sample_vetoes + holdout_vetoes,
     )
     in_sample_metrics = _metrics_from_curve(
         eq_s.iloc[:is_len], bn_s.iloc[:is_len], ex_s.iloc[:is_len],
-        initial_capital=float(eq_s.iloc[0]),
+        initial_capital=Decimal(str(eq_s.iloc[0])),
         total_costs=in_sample_costs,
         total_trades=in_sample_trades,
         turnovers=in_sample_turnovers,
-        vetoed_signals=0,
+        vetoed_signals=in_sample_vetoes,
     )
     holdout_metrics = _metrics_from_curve(
         eq_s.iloc[is_len:], bn_s.iloc[is_len:], ex_s.iloc[is_len:],
-        initial_capital=float(eq_s.iloc[is_len]),
+        initial_capital=Decimal(str(eq_s.iloc[is_len])) if is_len < len(eq_s) else _ZERO,
         total_costs=holdout_costs,
         total_trades=holdout_trades,
         turnovers=holdout_turnovers,
-        vetoed_signals=vetoed_total,
+        vetoed_signals=holdout_vetoes,
     )
 
     last_d = dates[-1]
@@ -291,6 +360,10 @@ def _simulate(
         for sym in close_df.columns
         if not pd.isna(close_df.loc[last_d, sym])
     }
+    unique_vetoed = sorted({t["symbol"] for t in vetoed_trades})
+    checksum = hashlib.sha256(
+        json.dumps(equity_rows, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
 
     return {
         "equity_rows": equity_rows,
@@ -302,7 +375,9 @@ def _simulate(
         "latest_date": last_d,
         "latest_prices": latest_prices,
         "latest_ewma_vol_pct": round(float(ewma_vol.iloc[-1]) * 100.0, 2),
-        "latest_vetoed": latest_vetoed,
+        "vetoed_trades": vetoed_trades,
+        "vetoed_symbols": unique_vetoed,
+        "checksum": checksum,
     }
 
 
@@ -313,9 +388,11 @@ def verify_future_invariance(
     strategy_cfg: StrategyConfig,
     cost_cfg: CostModelConfig,
     *,
-    initial_capital_inr: float,
-    max_position_pct: float = 10.0,
+    initial_capital_inr: Decimal,
+    max_position_pct: Decimal = Decimal("10.0"),
     veto_symbols: set[str] | None = None,
+    cost_schedules: tuple[CostSchedule, ...] | None = None,
+    holdout_start: date | None = None,
 ) -> bool:
     """Mutate future prices/benchmark after a cutoff date and verify ALL prior signals are unchanged."""
     base = _simulate(
@@ -323,6 +400,8 @@ def verify_future_invariance(
         initial_capital_inr=initial_capital_inr,
         max_position_pct=max_position_pct,
         veto_symbols=veto_symbols,
+        cost_schedules=cost_schedules,
+        holdout_start=holdout_start,
     )
     cutoff_idx = int(len(close_df) * 0.72)
     cutoff_date = str(close_df.index[cutoff_idx])
@@ -337,6 +416,8 @@ def verify_future_invariance(
         initial_capital_inr=initial_capital_inr,
         max_position_pct=max_position_pct,
         veto_symbols=veto_symbols,
+        cost_schedules=cost_schedules,
+        holdout_start=holdout_start,
     )
     for d, w in base["signals_history"].items():
         if d <= cutoff_date and perturbed["signals_history"].get(d) != w:
@@ -351,53 +432,78 @@ def run_backtest_suite(
     strategy_cfg: StrategyConfig,
     cost_cfg: CostModelConfig,
     *,
-    initial_capital_inr: float = 1_000_000.0,
-    max_position_pct: float = 10.0,
+    initial_capital_inr: float | Decimal = Decimal("1000000.00"),
+    max_position_pct: float | Decimal = Decimal("10.0"),
     veto_symbols: set[str] | None = None,
+    cost_schedules: tuple[CostSchedule, ...] | None = None,
+    holdout_start: date | None = None,
+    in_sample_only: bool = False,
+    clock: ClockPort | None = None,
 ) -> BacktestReport:
-    """Run primary backtest, determinism check, future-invariance test, and no-veto comparison."""
+    """Run deterministic backtest with side-by-side veto vs no-veto comparison and optional HoldoutGuard."""
+    clk = clock or SystemClock()
+    init_cap = Decimal(str(initial_capital_inr))
+    cap_pct = Decimal(str(max_position_pct))
+    resolved_holdout_start = holdout_start or strategy_cfg.holdout_start
+
+    work_close = close_df
+    work_bench = benchmark
+    if in_sample_only:
+        guard = HoldoutGuard(build_holdout_split(resolved_holdout_start))
+        cutoff = guard.in_sample_cutoff_iso()
+        work_close = close_df.loc[close_df.index < cutoff]
+        work_bench = benchmark.loc[benchmark.index < cutoff]
+        guard.assert_in_sample_dates(work_close.index.tolist())
+
     res1 = _simulate(
-        close_df, membership_df, benchmark, strategy_cfg, cost_cfg,
-        initial_capital_inr=initial_capital_inr,
-        max_position_pct=max_position_pct,
+        work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
+        initial_capital_inr=init_cap,
+        max_position_pct=cap_pct,
         veto_symbols=veto_symbols,
+        cost_schedules=cost_schedules,
+        holdout_start=resolved_holdout_start,
     )
     res2 = _simulate(
-        close_df, membership_df, benchmark, strategy_cfg, cost_cfg,
-        initial_capital_inr=initial_capital_inr,
-        max_position_pct=max_position_pct,
+        work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
+        initial_capital_inr=init_cap,
+        max_position_pct=cap_pct,
         veto_symbols=veto_symbols,
+        cost_schedules=cost_schedules,
+        holdout_start=resolved_holdout_start,
     )
     determinism_ok = res1["equity_rows"] == res2["equity_rows"]
 
     invariance_ok = verify_future_invariance(
-        close_df, membership_df, benchmark, strategy_cfg, cost_cfg,
-        initial_capital_inr=initial_capital_inr,
-        max_position_pct=max_position_pct,
+        work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
+        initial_capital_inr=init_cap,
+        max_position_pct=cap_pct,
         veto_symbols=veto_symbols,
+        cost_schedules=cost_schedules,
+        holdout_start=resolved_holdout_start,
     )
 
-    no_veto_metrics: BacktestMetrics | None = None
-    if veto_symbols and strategy_cfg.enable_ai_veto:
-        nv = _simulate(
-            close_df, membership_df, benchmark, strategy_cfg, cost_cfg,
-            initial_capital_inr=initial_capital_inr,
-            max_position_pct=max_position_pct,
-            veto_symbols=set(),
-        )
-        no_veto_metrics = nv["full"]
-
-    checksum = hashlib.sha256(
-        json.dumps(res1["equity_rows"], sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]
+    # Always compute no-veto baseline using identical code path (single source of truth for D1!)
+    nv = _simulate(
+        work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
+        initial_capital_inr=init_cap,
+        max_position_pct=cap_pct,
+        veto_symbols=set(),
+        cost_schedules=cost_schedules,
+        holdout_start=resolved_holdout_start,
+    )
 
     return BacktestReport(
         strategy_name=strategy_cfg.name,
-        params=strategy_cfg.model_dump(),
+        params=strategy_cfg.model_dump(mode="json"),
         full_period=res1["full"],
         in_sample=res1["in_sample"],
         unseen_holdout=res1["unseen_holdout"],
-        no_veto_comparison=no_veto_metrics,
+        no_veto_comparison=nv["full"],
+        no_veto_checksum=nv["checksum"],
+        vetoed_trades=res1["vetoed_trades"],
+        holdout_start=resolved_holdout_start.isoformat(),
+        in_sample_only=in_sample_only,
+        evaluated_at=clk.now_utc().isoformat(),
         future_invariance_passed=invariance_ok,
         determinism_passed=determinism_ok,
         pit_membership_used=not membership_df.empty,
@@ -406,6 +512,6 @@ def run_backtest_suite(
         latest_date=res1["latest_date"],
         latest_prices=res1["latest_prices"],
         latest_ewma_vol_pct=res1["latest_ewma_vol_pct"],
-        vetoed_symbols=res1["latest_vetoed"],
-        checksum=checksum,
+        vetoed_symbols=res1["vetoed_symbols"],
+        checksum=res1["checksum"],
     )

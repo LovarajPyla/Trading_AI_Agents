@@ -76,6 +76,7 @@ class StrategyConfig(BaseModel):
     max_gross_exposure_pct: float = 100.0
     no_trade_band_pct: float = 15.0
     holdout_split_ratio: float = 0.25
+    holdout_start: date = date(2025, 9, 23)
     enable_ai_veto: bool = True
 
 

@@ -102,7 +102,7 @@ def to_schema_kill_state(state: DomainKillSwitchState) -> KillSwitchState:
         triggered_at=state.triggered_at,
         source=state.source,
         cancelled_pending_orders=state.cancelled_pending_orders,
-        consecutive_errors=len(state.error_timestamps_mono),
+        error_streak=len(state.error_timestamps_utc),
         reset_at=state.reset_at,
         reset_by=state.reset_by,
     )

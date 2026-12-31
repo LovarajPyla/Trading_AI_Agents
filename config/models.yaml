@@ -1,0 +1,50 @@
+# Role-to-model routing (PDF Part 2 & Part 9)
+# Tester and Analyser intentionally use DIFFERENT model profiles than Developer
+# to avoid groupthink / self-confirmation bias.
+# Set default_provider to "mock" for zero-key deterministic runs.
+# Supported providers: "mock", "anthropic", "openai", "gemini", "openai_compat"
+
+default_provider: "mock"
+
+roles:
+  ceo:
+    provider: "mock"
+    model: "claude-opus-4-6"         # Swap to your preferred executive model
+    temperature: 0.2
+    cost_per_1k_input_usd: 0.015
+    cost_per_1k_output_usd: 0.075
+
+  planner:
+    provider: "mock"
+    model: "claude-sonnet-4-5"
+    temperature: 0.2
+    cost_per_1k_input_usd: 0.003
+    cost_per_1k_output_usd: 0.015
+
+  developer:
+    provider: "mock"
+    model: "claude-sonnet-4-5"
+    temperature: 0.3
+    cost_per_1k_input_usd: 0.003
+    cost_per_1k_output_usd: 0.015
+
+  tester:
+    provider: "mock"
+    model: "gpt-4.1"                 # Different vendor/model from Developer
+    temperature: 0.0
+    cost_per_1k_input_usd: 0.002
+    cost_per_1k_output_usd: 0.008
+
+  analyser:
+    provider: "mock"
+    model: "gemini-2.5-pro"          # Different vendor/model from Developer (devil's advocate)
+    temperature: 0.2
+    cost_per_1k_input_usd: 0.00125
+    cost_per_1k_output_usd: 0.01
+
+  authoriser:
+    provider: "mock"
+    model: "claude-opus-4-6"         # Independent checklist gatekeeper
+    temperature: 0.0
+    cost_per_1k_input_usd: 0.015
+    cost_per_1k_output_usd: 0.075

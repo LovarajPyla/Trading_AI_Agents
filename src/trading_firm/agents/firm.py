@@ -1,0 +1,675 @@
+"""Top-level TradingFirm orchestrator wiring Owner > CEO > Departments > Control Layer > Paper Broker."""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from trading_firm.agents.ceo import CEOAgent
+from trading_firm.agents.department import DepartmentRunner
+from trading_firm.agents.spec_loader import SpecCatalog
+from trading_firm.broker.paper import PaperBroker
+from trading_firm.config import FirmConfig, load_config
+from trading_firm.control.approval_queue import ApprovalQueue
+from trading_firm.control.audit_log import AuditLog
+from trading_firm.control.budgets import BudgetTracker
+from trading_firm.control.injection_guard import sanitize_untrusted_text
+from trading_firm.control.kill_switch import KillSwitch, KillSwitchTrippedError
+from trading_firm.control.order_gate import OrderGate
+from trading_firm.data.citations import SourceRegistry
+from trading_firm.data.store import MarketDataStore
+from trading_firm.models.schemas import (
+    ActorType,
+    ApprovalItem,
+    BacktestReport,
+    DepartmentName,
+    FillReport,
+    FirmCycleResult,
+    GateStatus,
+    KillSwitchState,
+    OrderRequest,
+    OrderSide,
+    PortfolioSnapshot,
+    new_id,
+)
+from trading_firm.strategy.backtester import run_backtest_suite
+
+
+class TradingFirm:
+    """Single composition root enforcing strict architectural isolation of broker credentials."""
+
+    def __init__(self, config: FirmConfig | None = None, *, root_dir: Path | None = None) -> None:
+        self.config = config or load_config(root_dir)
+        self.specs = SpecCatalog(self.config.specs_path)
+
+        # Control layer (deterministic plain code)
+        self.audit_log = AuditLog(self.config.db_file)
+        self.approvals = ApprovalQueue(
+            self.config.db_file,
+            self.audit_log,
+            timeout_hours=self.config.governance.approval_timeout_hours,
+        )
+        self.kill_switch = KillSwitch(
+            self.config.kill_switch_path,
+            self.audit_log,
+            on_trigger_cancel_pending=self.approvals.cancel_all_pending,
+        )
+        self.budgets = BudgetTracker(self.config.governance, self.audit_log)
+
+        # Market data store (auto-seeded deterministically if empty)
+        self.data_store = MarketDataStore(self.config.db_file)
+        self.data_store.ensure_seeded()
+
+        # Broker is private inside OrderGate — NEVER passed to CEO or department agents!
+        _paper_broker = PaperBroker(
+            self.config.db_file,
+            initial_capital_inr=self.config.firm.initial_capital_inr,
+            cost_config=self.config.costs,
+        )
+        self.order_gate = OrderGate(
+            broker=_paper_broker,
+            kill_switch=self.kill_switch,
+            audit_log=self.audit_log,
+            limits=self.config.risk_limits,
+            known_symbols=self.data_store.get_known_symbols(),
+        )
+        # Keep private handle only for Owner-verified status tests inside this process
+        self._paper_broker_for_tests = _paper_broker
+
+        # Executive & Department runners (zero broker references)
+        self.ceo = CEOAgent(
+            config=self.config,
+            specs=self.specs,
+            kill_switch=self.kill_switch,
+            budgets=self.budgets,
+            audit_log=self.audit_log,
+        )
+        self.dept_runner = DepartmentRunner(
+            config=self.config,
+            specs=self.specs,
+            kill_switch=self.kill_switch,
+            budgets=self.budgets,
+            audit_log=self.audit_log,
+        )
+        self.last_cycle: FirmCycleResult | None = None
+        self.last_backtest: BacktestReport | None = None
+        self._init_snapshot_table()
+        self._load_persisted_snapshots()
+
+    def _init_snapshot_table(self) -> None:
+        import sqlite3
+
+        with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS firm_snapshots (
+                    key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def _save_snapshot(self, key: str, payload_json: str) -> None:
+        import sqlite3
+
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
+            conn.execute(
+                """
+                INSERT INTO firm_snapshots (key, payload_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                """,
+                (key, payload_json, now),
+            )
+
+    def _load_persisted_snapshots(self) -> None:
+        import sqlite3
+
+        with sqlite3.connect(str(self.config.db_file), timeout=30.0) as conn:
+            rows = conn.execute("SELECT key, payload_json FROM firm_snapshots").fetchall()
+        for key, payload_json in rows:
+            if key == "last_backtest":
+                self.last_backtest = BacktestReport.model_validate_json(payload_json)
+            elif key == "last_cycle":
+                self.last_cycle = FirmCycleResult.model_validate_json(payload_json)
+
+    # ---- Owner-level controls (sit ABOVE the CEO) ----
+
+    def owner_trigger_kill_switch(self, reason: str = "Manual Owner emergency stop") -> KillSwitchState:
+        return self.kill_switch.trigger(ActorType.OWNER, reason, source="manual_owner")
+
+    def owner_reset_kill_switch(self, note: str = "Owner verified safe to resume") -> KillSwitchState:
+        return self.kill_switch.reset(ActorType.OWNER, note=note)
+
+    def owner_close_all_positions(self, confirmation: str) -> list[FillReport]:
+        _, latest_prices = self.data_store.get_latest_prices()
+        return self.order_gate.close_all_positions(
+            ActorType.OWNER, confirmation, latest_prices=latest_prices
+        )
+
+    def owner_decide_approval(
+        self,
+        approval_id: str,
+        *,
+        approve: bool,
+        note: str = "",
+    ) -> ApprovalItem:
+        decided = self.approvals.decide(
+            approval_id, ActorType.OWNER, approve=approve, note=note
+        )
+        if not approve or decided.kind != "order" or decided.order is None:
+            return decided
+
+        # Execute approved order strictly through the deterministic OrderGate
+        _, latest_prices = self.data_store.get_latest_prices()
+        gate_check = self.order_gate.validate(
+            decided.order, owner_approved=True, latest_prices=latest_prices
+        )
+        if not gate_check.allowed:
+            return self.approvals.mark_execution_outcome(
+                approval_id,
+                status="BLOCKED",
+                gate_result=gate_check,
+                note="; ".join(gate_check.reasons),
+            )
+        fill = self.order_gate.execute(
+            decided.order, owner_approved=True, latest_prices=latest_prices
+        )
+        return self.approvals.mark_execution_outcome(
+            approval_id,
+            status="EXECUTED",
+            gate_result=gate_check,
+            fill=fill,
+            note=note or f"Filled {fill.quantity} @ INR {fill.fill_price:,.2f}",
+        )
+
+    # ---- Full Firm Operations ----
+
+    def run_backtest(self, *, veto_symbols: set[str] | None = None) -> BacktestReport:
+        close_df = self.data_store.get_close_matrix()
+        membership_df = self.data_store.get_membership_df()
+        benchmark = self.data_store.get_benchmark()
+        if veto_symbols is None and self.config.strategy.enable_ai_veto:
+            veto_symbols = {
+                a["symbol"] for a in self.data_store.get_announcements() if a.get("veto")
+            }
+        report = run_backtest_suite(
+            close_df,
+            membership_df,
+            benchmark,
+            self.config.strategy,
+            self.config.costs,
+            initial_capital_inr=self.config.firm.initial_capital_inr,
+            max_position_pct=self.config.risk_limits.max_position_pct,
+            veto_symbols=veto_symbols,
+        )
+        self.last_backtest = report
+        self._save_snapshot("last_backtest", report.model_dump_json())
+        return report
+
+    def run_cycle(
+        self,
+        goal: str = "Generate and audit monthly NIFTY 100 momentum rebalance orders",
+        *,
+        simulate_research_first_draft_defect: bool = False,
+        force_fail_department: DepartmentName | None = None,
+    ) -> FirmCycleResult:
+        """Run Owner -> CEO -> Research -> Backtest -> Execution -> Owner Approval Queue."""
+        run_id = new_id("cycle")
+        citations = SourceRegistry()
+        escalations: list[str] = []
+        proposed_approvals: list[ApprovalItem] = []
+
+        self.audit_log.append(
+            ActorType.OWNER,
+            "firm_cycle_requested",
+            {"goal": goal, "mode": self.config.firm.mode},
+            run_id=run_id,
+        )
+
+        # Hard check: Kill Switch sits ABOVE CEO
+        try:
+            self.kill_switch.ensure_disarmed("firm.run_cycle")
+            ceo_plan = self.ceo.plan_cycle(goal, run_id)
+        except KillSwitchTrippedError as exc:
+            report_md = self.ceo.compose_daily_report(
+                goal=goal,
+                run_id=run_id,
+                status="BLOCKED_KILL_SWITCH",
+                research=None,
+                backtest=None,
+                execution=None,
+                report=self.last_backtest,
+                approvals=[],
+                escalations=[str(exc)],
+                citations=citations,
+            )
+            res = FirmCycleResult(
+                run_id=run_id,
+                goal=goal,
+                finished_at=datetime.now(timezone.utc),
+                status="BLOCKED_KILL_SWITCH",
+                kill_switch_armed=True,
+                escalations=[str(exc)],
+                daily_report_markdown=report_md,
+                sources=citations.all(),
+            )
+            self.last_cycle = res
+            return res
+
+        latest_date, latest_prices = self.data_store.get_latest_prices()
+        announcements = self.data_store.get_announcements()
+        data_summary = self.data_store.summary()
+
+        src_prices = citations.add(
+            "price_history",
+            f"NIFTY100 PIT ({data_summary['start_date']}..{latest_date})",
+            "Local SQLite Store (synthetic NSE seed 42)",
+            latest_date,
+        )
+        src_filings = citations.add(
+            "announcements",
+            f"{len(announcements)} NSE/BSE events",
+            "Local Announcements Feed (sanitized untrusted data)",
+            latest_date,
+        )
+
+        # ---------- DEPARTMENT 1: RESEARCH ----------
+        def research_dev(round_num: int, feedback: str, ctx: dict[str, Any]) -> dict[str, Any]:
+            sanitized_items = []
+            injection_warnings: list[str] = []
+            veto_symbols: list[str] = []
+            for a in announcements:
+                san = sanitize_untrusted_text(a["headline"], source_label=f"{a['symbol']}:{a['source']}")
+                sanitized_items.append(
+                    {
+                        "symbol": a["symbol"],
+                        "event_type": a["event_type"],
+                        "tone": a["tone"],
+                        "veto": a["veto"],
+                        "wrapped_headline": san.wrapped,
+                        "flagged_patterns": san.flagged_patterns,
+                    }
+                )
+                if san.is_suspicious:
+                    injection_warnings.append(f"{a['symbol']}: {', '.join(san.flagged_patterns)}")
+                    self.audit_log.append(
+                        ActorType.CONTROL_LAYER,
+                        "prompt_injection_flagged",
+                        {"symbol": a["symbol"], "patterns": san.flagged_patterns, "source": a["source"]},
+                        run_id=run_id,
+                        severity="WARNING",
+                    )
+                if a["veto"]:
+                    veto_symbols.append(a["symbol"])
+
+            missing_rationale = (
+                (simulate_research_first_draft_defect and round_num == 1)
+                or (force_fail_department == DepartmentName.RESEARCH)
+            )
+            return {
+                "summary": f"NIFTY 100 6-12m momentum (skip 1m) with EWMA 12% vol sizing and sentiment veto [{src_prices.index}][{src_filings.index}]",
+                "universe": "NIFTY_100_PIT",
+                "entry_rule": f"Top {self.config.strategy.top_n_holdings} positive 6-12m momentum (skip {self.config.strategy.skip_recent_days}d), monthly rebalance",
+                "exit_rule": "Drops outside top momentum basket or breaches 10% cap / severe adverse sentiment veto",
+                "economic_reason": "" if missing_rationale else "Investor underreaction & slow institutional diffusion; crashes on sharp V-shaped reversals.",
+                "citations": [src_prices.index, src_filings.index],
+                "veto_symbols": sorted(set(veto_symbols)),
+                "injection_warnings": injection_warnings,
+                "sanitized_announcements": sanitized_items,
+            }
+
+        def research_tester(deliv: dict[str, Any], round_num: int) -> tuple[bool, list[dict[str, Any]], list[str]]:
+            checks = [
+                ("has_citations", bool(deliv.get("citations"))),
+                ("unambiguous_entry_exit", bool(deliv.get("entry_rule")) and bool(deliv.get("exit_rule"))),
+                ("economic_reason_present", bool(deliv.get("economic_reason"))),
+                ("injection_scan_done", "sanitized_announcements" in deliv),
+            ]
+            ev = [{"check": name, "passed": ok} for name, ok in checks]
+            defects = [f"Missing/failed research check: {name}" for name, ok in checks if not ok]
+            return all(ok for _, ok in checks), ev, defects
+
+        def research_checklist(deliv: dict[str, Any], tester_ok: bool, ev: list[dict[str, Any]]) -> dict[str, bool]:
+            return {
+                "exact_universe_entry_exit": bool(deliv.get("universe") and deliv.get("entry_rule") and deliv.get("exit_rule")),
+                "citations_attached": bool(deliv.get("citations")),
+                "economic_rationale_stated": bool(deliv.get("economic_reason")),
+                "prompt_injection_guarded": "sanitized_announcements" in deliv,
+                "tester_passed": tester_ok,
+            }
+
+        research_res = self.dept_runner.run_department(
+            department=DepartmentName.RESEARCH,
+            task_brief=f"Specify testable hypothesis for: {goal}",
+            run_id=run_id,
+            citations=citations,
+            developer_fn=research_dev,
+            tester_fn=research_tester,
+            checklist_fn=research_checklist,
+        )
+
+        if research_res.final_status != GateStatus.APPROVED:
+            escalations.append(research_res.escalation_reason)
+            self.approvals.enqueue(
+                kind="escalation",
+                title=f"ESCALATION: Research Department ({research_res.final_status.value})",
+                reason=research_res.escalation_reason,
+                sources=citations.all(),
+                run_id=run_id,
+            )
+            return self._finalize_cycle(
+                run_id, goal, "ESCALATED", research_res, None, None, None, proposed_approvals, escalations, ceo_plan, citations
+            )
+
+        # ---------- DEPARTMENT 2: BACKTESTING ----------
+        veto_set = set(research_res.deliverable.get("veto_symbols", []))
+
+        def backtest_dev(round_num: int, feedback: str, ctx: dict[str, Any]) -> dict[str, Any]:
+            bt = self.run_backtest(veto_symbols=veto_set)
+            src_bt = citations.add(
+                "backtest_suite",
+                f"{bt.strategy_name} checksum={bt.checksum}",
+                "Deterministic Python Backtester",
+                bt.latest_date,
+            )
+            forced_fail = force_fail_department == DepartmentName.BACKTEST
+            return {
+                "summary": (
+                    f"Backtest {bt.full_period.total_return_pct:+.2f}% vs Bench {bt.full_period.benchmark_return_pct:+.2f}% "
+                    f"(Holdout {bt.unseen_holdout.total_return_pct:+.2f}%, Costs INR {bt.full_period.total_costs_inr:,.0f}) [{src_bt.index}]"
+                ),
+                "report": bt.model_dump(),
+                "citation_index": src_bt.index,
+                "forced_fail": forced_fail,
+            }
+
+        def backtest_tester(deliv: dict[str, Any], round_num: int) -> tuple[bool, list[dict[str, Any]], list[str]]:
+            bt = BacktestReport.model_validate(deliv["report"])
+            checks = [
+                ("deterministic_rerun", bt.determinism_passed),
+                ("future_invariance_no_lookahead", bt.future_invariance_passed),
+                ("pit_membership_no_survivorship", bt.pit_membership_used),
+                ("indian_costs_deducted", bt.full_period.total_costs_inr >= 0 and bt.full_period.total_trades > 0),
+                ("unseen_holdout_present", bt.unseen_holdout.start_date != "" and bt.unseen_holdout.end_date != ""),
+                ("policy_pass", not deliv.get("forced_fail", False)),
+            ]
+            ev = [{"check": n, "passed": ok} for n, ok in checks]
+            defects = [f"Backtest check failed: {n}" for n, ok in checks if not ok]
+            return all(ok for _, ok in checks), ev, defects
+
+        def backtest_checklist(deliv: dict[str, Any], tester_ok: bool, ev: list[dict[str, Any]]) -> dict[str, bool]:
+            bt = BacktestReport.model_validate(deliv["report"])
+            return {
+                "reproducible": bt.determinism_passed,
+                "pit_no_survivorship": bt.pit_membership_used,
+                "future_invariant": bt.future_invariance_passed,
+                "costs_applied": bt.full_period.total_costs_inr >= 0,
+                "holdout_reported": bool(bt.unseen_holdout.start_date),
+                "tester_passed": tester_ok,
+            }
+
+        backtest_res = self.dept_runner.run_department(
+            department=DepartmentName.BACKTEST,
+            task_brief="Run reproducible PIT backtest with Indian costs, holdout split, and future-invariance audit.",
+            run_id=run_id,
+            citations=citations,
+            developer_fn=backtest_dev,
+            tester_fn=backtest_tester,
+            checklist_fn=backtest_checklist,
+        )
+        bt_report = self.last_backtest
+
+        if backtest_res.final_status != GateStatus.APPROVED or bt_report is None:
+            escalations.append(backtest_res.escalation_reason)
+            self.approvals.enqueue(
+                kind="escalation",
+                title=f"ESCALATION: Backtesting Department ({backtest_res.final_status.value})",
+                reason=backtest_res.escalation_reason,
+                sources=citations.all(),
+                run_id=run_id,
+            )
+            return self._finalize_cycle(
+                run_id, goal, "ESCALATED", research_res, backtest_res, None, bt_report, proposed_approvals, escalations, ceo_plan, citations
+            )
+
+        # ---------- DEPARTMENT 3: EXECUTION ----------
+        def execution_dev(round_num: int, feedback: str, ctx: dict[str, Any]) -> dict[str, Any]:
+            snap = self.order_gate.get_portfolio_snapshot(latest_prices)
+            equity = snap.equity_inr
+            held_qty = {p.symbol: p.quantity for p in snap.positions}
+            target_weights = bt_report.latest_target_weights
+            # Cap order count cleanly so demo approval queue stays focused and within daily order cap
+            now_utc = datetime.now(timezone.utc)
+            orders: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            veto_note = f" (vetoed: {', '.join(bt_report.vetoed_symbols)})" if bt_report.vetoed_symbols else ""
+
+            for sym, w in sorted(target_weights.items(), key=lambda x: -x[1])[:8]:
+                px = latest_prices.get(sym, 0.0)
+                if px <= 0:
+                    continue
+                target_val = equity * min(w, self.config.risk_limits.max_position_pct / 100.0)
+                target_shares = int(math.floor(target_val / px))
+                delta = target_shares - held_qty.get(sym, 0)
+                if delta <= 0:
+                    continue
+                # Conservative 5% stop ensures risk per trade <= 0.5% of equity
+                stop_px = round(px * 0.95, 2)
+                idem = f"{bt_report.latest_date}_{sym}_BUY_{delta}"
+                if idem in seen_keys:
+                    continue
+                seen_keys.add(idem)
+                req = OrderRequest(
+                    idempotency_key=idem,
+                    symbol=sym,
+                    side=OrderSide.BUY,
+                    quantity=delta,
+                    limit_price=round(px, 2),
+                    last_price=round(px, 2),
+                    stop_loss_price=stop_px,
+                    data_timestamp=now_utc,
+                    reason=(
+                        f"NIFTY 100 momentum rebalance target {w*100:.2f}% "
+                        f"(EWMA vol {bt_report.latest_ewma_vol_pct:.2f}%){veto_note}"
+                    ),
+                    sources=citations.all(),
+                    run_id=run_id,
+                    rebalance_date=bt_report.latest_date,
+                )
+                orders.append(req.model_dump(mode="json"))
+
+            return {
+                "summary": f"Prepared {len(orders)} risk-checked rebalance order request(s) for Owner approval (rebalance {bt_report.latest_date})",
+                "orders": orders,
+                "forced_fail": force_fail_department == DepartmentName.EXECUTION,
+                "reconciled": True,
+                "expected_positions": held_qty,
+            }
+
+        def execution_tester(deliv: dict[str, Any], round_num: int) -> tuple[bool, list[dict[str, Any]], list[str]]:
+            orders_raw = deliv.get("orders", [])
+            gate_ok = True
+            seen: set[str] = set()
+            dup_ok = True
+            gate_reasons: list[str] = []
+            for o_raw in orders_raw:
+                o = OrderRequest.model_validate(o_raw)
+                if o.idempotency_key in seen:
+                    dup_ok = False
+                seen.add(o.idempotency_key)
+                # Pre-screen with owner_approved=True purely to verify deterministic risk limits
+                chk = self.order_gate.validate(
+                    o, owner_approved=True, latest_prices=latest_prices, auto_trip_on_breach=False
+                )
+                if not chk.allowed:
+                    gate_ok = False
+                    gate_reasons.extend(chk.reasons)
+
+            rec_ok, mismatches = self.order_gate.reconcile(deliv.get("expected_positions", {}))
+            ks_ok = not self.kill_switch.is_armed()
+            checks = [
+                ("kill_switch_disarmed", ks_ok),
+                ("no_duplicate_orders", dup_ok),
+                ("order_gate_precheck", gate_ok),
+                ("position_reconciliation", rec_ok),
+                ("policy_pass", not deliv.get("forced_fail", False)),
+            ]
+            ev = [{"check": n, "passed": ok} for n, ok in checks]
+            defects = [f"Execution check failed: {n}" for n, ok in checks if not ok]
+            defects.extend(gate_reasons)
+            defects.extend(mismatches)
+            return all(ok for _, ok in checks), ev, defects
+
+        def execution_checklist(deliv: dict[str, Any], tester_ok: bool, ev: list[dict[str, Any]]) -> dict[str, bool]:
+            return {
+                "no_duplicates": True,
+                "kill_switch_disarmed": not self.kill_switch.is_armed(),
+                "orders_prechecked_by_gate": tester_ok,
+                "reconciled_with_broker": bool(deliv.get("reconciled", False)),
+                "routed_to_owner_approval": True,
+            }
+
+        execution_res = self.dept_runner.run_department(
+            department=DepartmentName.EXECUTION,
+            task_brief="Convert approved momentum target weights into risk-checked orders for Owner approval.",
+            run_id=run_id,
+            citations=citations,
+            developer_fn=execution_dev,
+            tester_fn=execution_tester,
+            checklist_fn=execution_checklist,
+        )
+
+        if execution_res.final_status != GateStatus.APPROVED:
+            escalations.append(execution_res.escalation_reason)
+            self.approvals.enqueue(
+                kind="escalation",
+                title=f"ESCALATION: Execution Department ({execution_res.final_status.value})",
+                reason=execution_res.escalation_reason,
+                sources=citations.all(),
+                run_id=run_id,
+            )
+            return self._finalize_cycle(
+                run_id, goal, "ESCALATED", research_res, backtest_res, execution_res, bt_report, proposed_approvals, escalations, ceo_plan, citations
+            )
+
+        # Route every approved order proposal to the Owner Approval Screen (NO auto-execution!)
+        for o_raw in execution_res.deliverable.get("orders", []):
+            order = OrderRequest.model_validate(o_raw)
+            pre = self.order_gate.validate(
+                order, owner_approved=True, latest_prices=latest_prices, auto_trip_on_breach=False
+            )
+            item = self.approvals.enqueue(
+                kind="order",
+                title=f"{order.side.value} {order.quantity} {order.symbol} @ INR {order.limit_price:,.2f}",
+                reason=order.reason,
+                order=order,
+                sources=order.sources,
+                gate_result=pre,
+                run_id=run_id,
+            )
+            proposed_approvals.append(item)
+
+        return self._finalize_cycle(
+            run_id,
+            goal,
+            "AWAITING_OWNER_APPROVAL" if proposed_approvals else "COMPLETED",
+            research_res,
+            backtest_res,
+            execution_res,
+            bt_report,
+            proposed_approvals,
+            escalations,
+            ceo_plan,
+            citations,
+        )
+
+    def _finalize_cycle(
+        self,
+        run_id: str,
+        goal: str,
+        status: str,
+        research: DepartmentRunResult | None,
+        backtest: DepartmentRunResult | None,
+        execution: DepartmentRunResult | None,
+        report: BacktestReport | None,
+        approvals: list[ApprovalItem],
+        escalations: list[str],
+        ceo_plan: dict[str, Any],
+        citations: SourceRegistry,
+    ) -> FirmCycleResult:
+        daily_md = self.ceo.compose_daily_report(
+            goal=goal,
+            run_id=run_id,
+            status=status,
+            research=research,
+            backtest=backtest,
+            execution=execution,
+            report=report,
+            approvals=approvals,
+            escalations=escalations,
+            citations=citations,
+        )
+        total_cost = float(ceo_plan.get("cost_usd", 0.0)) + sum(
+            d.total_cost_usd for d in (research, backtest, execution) if d is not None
+        )
+        total_tokens = int(ceo_plan.get("tokens", 0)) + sum(
+            d.total_tokens for d in (research, backtest, execution) if d is not None
+        )
+        result = FirmCycleResult(
+            run_id=run_id,
+            goal=goal,
+            finished_at=datetime.now(timezone.utc),
+            status=status,
+            kill_switch_armed=self.kill_switch.is_armed(),
+            research=research,
+            backtest=backtest,
+            execution=execution,
+            backtest_report=report,
+            proposed_approvals=approvals,
+            escalations=escalations,
+            daily_report_markdown=daily_md,
+            total_cost_usd=round(total_cost, 6),
+            total_tokens=total_tokens,
+            sources=citations.all(),
+        )
+        self.last_cycle = result
+        self._save_snapshot("last_cycle", result.model_dump_json())
+        self.audit_log.append(
+            ActorType.CEO,
+            "firm_cycle_completed",
+            {
+                "status": status,
+                "proposed_orders": len(approvals),
+                "escalations": len(escalations),
+                "total_cost_usd": result.total_cost_usd,
+                "total_tokens": result.total_tokens,
+            },
+            run_id=run_id,
+        )
+        return result
+
+    def get_status(self) -> dict[str, Any]:
+        _, latest_prices = self.data_store.get_latest_prices()
+        portfolio: PortfolioSnapshot = self.order_gate.get_portfolio_snapshot(latest_prices)
+        audit_ok, audit_count, audit_msg = self.audit_log.verify_integrity()
+        return {
+            "firm_name": self.config.firm.name,
+            "mode": self.config.firm.mode,
+            "universe": self.config.firm.universe,
+            "kill_switch": self.kill_switch.get_state().model_dump(mode="json"),
+            "portfolio": portfolio.model_dump(mode="json"),
+            "budgets": self.budgets.snapshot(),
+            "risk_limits": self.config.risk_limits.model_dump(),
+            "strategy": self.config.strategy.model_dump(),
+            "models": self.config.models.model_dump(),
+            "pending_approvals_count": len(self.approvals.list_items(status="PENDING")),
+            "audit_integrity": {"ok": audit_ok, "count": audit_count, "detail": audit_msg},
+            "data_summary": self.data_store.summary(),
+            "specs": self.specs.summary(),
+        }

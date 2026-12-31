@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Trading Firm — Owner Control Plane</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Cpath d='M7 22l6-7 5 4 7-9' stroke='%2338bdf8' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='25' cy='10' r='2.5' fill='%2310b981'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg: #0b0f17;
+    --surface: #121826;
+    --surface-2: #192235;
+    --border: #26324a;
+    --text: #e6ecf5;
+    --muted: #8fa0bd;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --green-bg: rgba(16, 185, 129, 0.14);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.14);
+    --red: #ef4444;
+    --red-bg: rgba(239, 68, 68, 0.16);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text);
+    line-height: 1.45; -webkit-font-smoothing: antialiased;
+  }
+  .killbar {
+    position: sticky; top: 0; z-index: 50;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 24px;
+    background: #0d1320; border-bottom: 1px solid var(--border);
+  }
+  .killbar.armed {
+    background: linear-gradient(90deg, #3b0a0a, #1e0b10);
+    border-bottom-color: var(--red);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+  .dot.armed { background: var(--red); box-shadow: 0 0 12px var(--red); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+  .brand-title { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .brand-sub { font-size: 12px; color: var(--muted); }
+  .btn-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  button {
+    font-family: inherit; font-size: 13px; font-weight: 600;
+    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--text); cursor: pointer; transition: 0.15s;
+  }
+  button:hover { border-color: var(--accent); background: #202c44; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-kill { background: #dc2626; border-color: #ef4444; color: #fff; letter-spacing: 0.3px; }
+  .btn-kill:hover { background: #b91c1c; border-color: #fca5a5; }
+  .btn-primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  .btn-primary:hover { background: #0369a1; }
+  .btn-approve { background: #059669; border-color: #10b981; color: #fff; }
+  .btn-approve:hover { background: #047857; }
+  .btn-danger-outline { background: transparent; border-color: rgba(239,68,68,.55); color: #fca5a5; }
+  .btn-danger-outline:hover { background: var(--red-bg); }
+  .wrap { max-width: 1340px; margin: 0 auto; padding: 20px 24px 60px; }
+  .org-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 10px 14px; margin-bottom: 18px; overflow-x: auto; white-space: nowrap;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    font-size: 11.5px;
+  }
+  .org-node {
+    padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--surface-2); font-weight: 600; flex-shrink: 0;
+  }
+  .org-node.owner { border-color: var(--red); background: var(--red-bg); color: #fecaca; }
+  .org-node.ceo { border-color: var(--accent); color: #bae6fd; }
+  .org-node.code { border-color: var(--green); background: var(--green-bg); color: #a7f3d0; }
+  .arrow { color: var(--muted); font-weight: 700; flex-shrink: 0; }
+  .err-banner {
+    padding: 10px 14px; margin-bottom: 14px; border-radius: 8px;
+    background: var(--red-bg); border: 1px solid var(--red); color: #fecaca;
+    font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  }
+  details.gate-details summary { cursor: pointer; list-style: none; white-space: nowrap; }
+  details.gate-details summary .badge { white-space: nowrap; }
+  details.gate-details summary::-webkit-details-marker { display: none; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .tab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 8px 14px; border-radius: 8px; font-weight: 600;
+  }
+  .tab.active { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; font-family: var(--mono);
+  }
+  .badge-green { background: var(--green-bg); color: #6ee7b7; border: 1px solid rgba(16,185,129,.35); }
+  .badge-amber { background: var(--amber-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,.35); }
+  .badge-red { background: var(--red-bg); color: #fca5a5; border: 1px solid rgba(239,68,68,.35); }
+  .badge-blue { background: rgba(56,189,248,.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,.35); }
+  .grid { display: grid; gap: 14px; }
+  .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); margin-bottom: 18px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+  }
+  .card h3 { margin: 0 0 10px; font-size: 14px; color: var(--text); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  .kpi-value { font-size: 21px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .controls-bar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px;
+    padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  }
+  input[type="text"] {
+    flex: 1; min-width: 240px; padding: 9px 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px;
+  }
+  label.chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  .dept-grid { grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); margin-bottom: 18px; }
+  .step-item {
+    padding: 10px 12px; margin-top: 8px; border-radius: 8px;
+    background: var(--bg); border: 1px solid var(--border); font-size: 12px;
+  }
+  .step-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .step-role { font-weight: 700; text-transform: uppercase; font-family: var(--mono); color: var(--accent); }
+  .step-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .ev-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  pre.briefing {
+    white-space: pre-wrap; font-family: var(--mono); font-size: 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px;
+    max-height: 360px; overflow: auto; margin: 0; color: #cbd5e1;
+  }
+  .hidden { display: none !important; }
+  .chart-wrap { width: 100%; overflow-x: auto; }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; z-index: 90;
+    padding: 12px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    background: var(--surface-2); border: 1px solid var(--accent); box-shadow: 0 10px 30px rgba(0,0,0,.5);
+  }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,.72); z-index: 80;
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal {
+    background: var(--surface); border: 1px solid var(--red); border-radius: 12px;
+    padding: 20px; max-width: 460px; width: 100%;
+  }
+  .empty { color: var(--muted); font-size: 13px; padding: 18px 0; text-align: center; }
+  .pos-bar { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; margin-top: 4px; width: 90px; }
+  .pos-fill { height: 100%; background: var(--accent); }
+  .pos-fill.warn { background: var(--amber); }
+</style>
+</head>
+<body>
+
+<div id="killbar" class="killbar">
+  <div class="brand">
+    <div id="ksDot" class="dot"></div>
+    <div>
+      <div class="brand-title">AI Trading Firm <span id="modeBadge" class="badge badge-blue">PAPER</span> <span id="ksBadge" class="badge badge-green">KILL SWITCH: DISARMED</span></div>
+      <div id="ksSub" class="brand-sub">Owner holds ultimate Kill Switch above CEO Agent · Deterministic Order Gate holds all broker access</div>
+    </div>
+  </div>
+  <div class="btn-group">
+    <button id="btnTriggerKill" class="btn-kill" onclick="triggerKill()">EMERGENCY KILL SWITCH</button>
+    <button id="btnResetKill" onclick="resetKill()" class="hidden">Owner Reset Kill Switch</button>
+    <button class="btn-danger-outline" onclick="openCloseAllModal()">Close All Positions…</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="org-strip">
+    <span class="org-node owner">OWNER (Kill Switch &amp; Approval)</span>
+    <span class="arrow">→</span>
+    <span class="org-node ceo">CEO Agent (No Keys)</span>
+    <span class="arrow">→</span>
+    <span class="org-node">Research</span>
+    <span class="arrow">→</span>
+    <span class="org-node">Backtest</span>
+    <span class="arrow">→</span>
+    <span class="org-node">Execution</span>
+    <span class="arrow">→</span>
+    <span class="org-node code">Order Gate (Code)</span>
+    <span class="arrow">→</span>
+    <span class="org-node code">Paper Broker &amp; Audit</span>
+  </div>
+
+  <div id="errBanner" class="err-banner hidden">
+    <span id="errBannerText"></span>
+    <button onclick="$('errBanner').classList.add('hidden')" style="padding:4px 10px;">Dismiss</button>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="overview" onclick="switchTab('overview')">Overview &amp; Agent Pipeline</button>
+    <button class="tab" data-tab="approvals" onclick="switchTab('approvals')">Approval Screen <span id="tabAprCount" class="badge badge-amber">0</span></button>
+    <button class="tab" data-tab="backtest" onclick="switchTab('backtest')">Backtest &amp; Unseen Holdout</button>
+    <button class="tab" data-tab="portfolio" onclick="switchTab('portfolio')">Portfolio &amp; Fills</button>
+    <button class="tab" data-tab="audit" onclick="switchTab('audit')">Audit Log &amp; Specs</button>
+  </div>
+
+  <!-- TAB 1: OVERVIEW -->
+  <section id="tab-overview">
+    <div id="kpiStrip" class="grid kpi-grid"></div>
+
+    <div class="controls-bar">
+      <input id="goalInput" type="text" value="Generate and audit monthly NIFTY 100 momentum rebalance orders" placeholder="Enter Owner goal for the CEO agent…" />
+      <label class="chk"><input type="checkbox" id="chkRework" /> Simulate Research 1st-draft defect (demo rework loop)</label>
+      <button class="btn-primary" id="btnRunCycle" onclick="runFirmCycle()">Run Firm Cycle</button>
+      <button onclick="runBacktest()">Run Backtest Only</button>
+    </div>
+
+    <div id="deptGrid" class="grid dept-grid">
+      <div class="card" style="grid-column:1/-1;"><div class="empty">Click <strong>Run Firm Cycle</strong> to dispatch CEO → Research → Backtest → Execution (Planner · Developer · Tester · Analyser · Final Authoriser).</div></div>
+    </div>
+
+    <div class="card">
+      <h3>CEO Daily Executive Briefing <span id="cycleStatusBadge" class="badge badge-blue">IDLE</span></h3>
+      <pre id="briefingPre" class="briefing">No cycle executed yet. Every department runs deterministic checks and cites numbered sources [1], [2].</pre>
+    </div>
+  </section>
+
+  <!-- TAB 2: APPROVALS -->
+  <section id="tab-approvals" class="hidden">
+    <div class="card">
+      <h3>
+        Owner Approval Screen (No Answer = Reject · Timeout 24h)
+        <button onclick="loadAll()">Refresh</button>
+      </h3>
+      <div id="approvalsBody"><div class="empty">No approval items yet.</div></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: BACKTEST -->
+  <section id="tab-backtest" class="hidden">
+    <div class="card" style="margin-bottom:14px;">
+      <h3>
+        Equity Curve vs NIFTY 100 Benchmark (After Full Indian Costs)
+        <span class="btn-group">
+          <span id="btBadges"></span>
+          <button class="btn-primary" onclick="runBacktest()">Re-run Backtest</button>
+        </span>
+      </h3>
+      <div id="chartContainer" class="chart-wrap"><div class="empty">Run a backtest or firm cycle to render the reproducible equity curve and unseen holdout split.</div></div>
+    </div>
+    <div id="btMetricsGrid" class="grid kpi-grid"></div>
+  </section>
+
+  <!-- TAB 4: PORTFOLIO -->
+  <section id="tab-portfolio" class="hidden">
+    <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));">
+      <div class="card">
+        <h3>Open Paper Positions (Max 10% per Stock)</h3>
+        <div id="positionsBody"><div class="empty">No open positions yet.</div></div>
+      </div>
+      <div class="card">
+        <h3>Executed Fills (with Indian Delivery Charges &amp; Slippage)</h3>
+        <div id="fillsBody"><div class="empty">No fills executed yet.</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: AUDIT & SPECS -->
+  <section id="tab-audit" class="hidden">
+    <div class="card" style="margin-bottom:14px;">
+      <h3>
+        Append-Only Audit Log (SHA-256 Hash Chain)
+        <span class="btn-group">
+          <span id="auditIntegrityBadge" class="badge badge-green">VERIFIED</span>
+          <button onclick="loadAudit()">Verify &amp; Refresh</button>
+        </span>
+      </h3>
+      <div id="auditBody"></div>
+    </div>
+    <div class="card">
+      <h3>Loaded Markdown Specs (TradingAgents-Inspired)</h3>
+      <div id="specsBody"></div>
+    </div>
+  </section>
+</div>
+
+<!-- Separate confirmed Close All Positions Modal -->
+<div id="closeAllModal" class="modal-bg hidden">
+  <div class="modal">
+    <h3 style="margin-top:0;color:#fca5a5;">Separate Action: Close All Positions</h3>
+    <p style="font-size:13px;color:var(--muted);">
+      Triggering the Kill Switch <strong>never</strong> sells holdings automatically.
+      This separate action liquidates every open paper holding. Type <code>CONFIRM CLOSE ALL</code> to proceed.
+    </p>
+    <input id="closeConfirmInput" type="text" placeholder="CONFIRM CLOSE ALL" style="width:100%;margin-bottom:12px;" />
+    <div class="btn-group" style="justify-content:flex-end;">
+      <button onclick="closeCloseAllModal()">Cancel</button>
+      <button class="btn-kill" onclick="confirmCloseAll()">Liquidate All Positions</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let toastTimer;
+
+function toast(msg, isErr = false) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? '#ef4444' : '#38bdf8';
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
+  if (isErr) {
+    $('errBannerText').textContent = msg;
+    $('errBanner').classList.remove('hidden');
+  }
+}
+
+function fmtInr(v) {
+  return '₹' + Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  ['overview','approvals','backtest','portfolio','audit'].forEach(t => {
+    $('tab-' + t).classList.toggle('hidden', t !== name);
+  });
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || res.statusText);
+  return data;
+}
+
+function badgeClass(status) {
+  if (['APPROVED','PASS','EXECUTED','COMPLETED','OK'].includes(status)) return 'badge-green';
+  if (['FAIL','REJECTED','BLOCKED','BLOCKED_KILL_SWITCH','ESCALATED','ERROR','CRITICAL'].includes(status)) return 'badge-red';
+  return 'badge-amber';
+}
+
+function renderStatus(st) {
+  const ks = st.kill_switch;
+  const pf = st.portfolio;
+  const ai = st.audit_integrity;
+  const bd = st.budgets;
+
+  $('killbar').classList.toggle('armed', ks.armed);
+  $('ksDot').classList.toggle('armed', ks.armed);
+  $('ksBadge').textContent = ks.armed ? 'KILL SWITCH: ARMED' : 'KILL SWITCH: DISARMED';
+  $('ksBadge').className = 'badge ' + (ks.armed ? 'badge-red' : 'badge-green');
+  $('ksSub').textContent = ks.armed
+    ? `BLOCKED (${ks.source}) — ${ks.reason || 'Armed'} · Triggered by ${ks.triggered_by} · Cancelled ${ks.cancelled_pending_orders} pending`
+    : 'Owner holds ultimate Kill Switch above CEO Agent · Deterministic Order Gate holds all broker access';
+  $('btnResetKill').classList.toggle('hidden', !ks.armed);
+  $('btnTriggerKill').classList.toggle('hidden', ks.armed);
+  $('tabAprCount').textContent = st.pending_approvals_count;
+  $('tabAprCount').className = 'badge ' + (st.pending_approvals_count > 0 ? 'badge-amber' : 'badge-green');
+
+  $('kpiStrip').innerHTML = `
+    <div class="card"><div class="kpi-label">Paper Equity</div><div class="kpi-value">${fmtInr(pf.equity_inr)}</div><div class="kpi-sub">Cash: ${fmtInr(pf.cash_inr)}</div></div>
+    <div class="card"><div class="kpi-label">Daily P&amp;L</div><div class="kpi-value" style="color:${pf.daily_pnl_pct<0?'#fca5a5':'#6ee7b7'}">${pf.daily_pnl_pct>=0?'+':''}${pf.daily_pnl_pct.toFixed(2)}%</div><div class="kpi-sub">Buy halt at -${st.risk_limits.max_daily_loss_pct}%</div></div>
+    <div class="card"><div class="kpi-label">Peak Drawdown</div><div class="kpi-value">${pf.drawdown_from_peak_pct.toFixed(2)}%</div><div class="kpi-sub">Halt at ${st.risk_limits.max_peak_drawdown_pct}% below peak</div></div>
+    <div class="card"><div class="kpi-label">Gross Exposure</div><div class="kpi-value">${pf.gross_exposure_pct.toFixed(1)}%</div><div class="kpi-sub">Max 100% · No leverage</div></div>
+    <div class="card"><div class="kpi-label">LLM Spend Today</div><div class="kpi-value">$${Number(bd.daily_spend_usd).toFixed(4)}</div><div class="kpi-sub">Cap: $${bd.daily_spend_cap_usd.toFixed(2)} · ${bd.daily_tokens} tok</div></div>
+    <div class="card"><div class="kpi-label">Audit Chain</div><div class="kpi-value" style="color:${ai.ok?'#6ee7b7':'#fca5a5'}">${ai.ok?'VALID':'ALERT'}</div><div class="kpi-sub">${ai.count} SHA-256 entries</div></div>
+  `;
+
+  // Positions
+  if (!pf.positions.length) {
+    $('positionsBody').innerHTML = '<div class="empty">No open positions yet. Approve orders from the Approval Screen to execute paper trades.</div>';
+  } else {
+    $('positionsBody').innerHTML = `<table><thead><tr><th>Symbol</th><th>Qty</th><th>Avg / Last</th><th>Value</th><th>Weight</th><th>Unrl P&amp;L</th></tr></thead><tbody>` +
+      pf.positions.map(p => `<tr>
+        <td><strong>${esc(p.symbol)}</strong></td>
+        <td style="font-family:var(--mono)">${p.quantity}</td>
+        <td style="font-family:var(--mono)">${fmtInr(p.avg_price)} / ${fmtInr(p.last_price)}</td>
+        <td style="font-family:var(--mono)">${fmtInr(p.market_value)}</td>
+        <td>${p.weight_pct.toFixed(1)}%<div class="pos-bar"><div class="pos-fill ${p.weight_pct>8.5?'warn':''}" style="width:${Math.min(100,p.weight_pct*10)}%"></div></div></td>
+        <td style="font-family:var(--mono);color:${p.unrealized_pnl<0?'#fca5a5':'#6ee7b7'}">${fmtInr(p.unrealized_pnl)}</td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+
+  // Specs
+  const sp = st.specs;
+  $('specsBody').innerHTML = `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));">
+    <div><div class="kpi-label" style="margin-bottom:6px;">Agents (${sp.agents.length})</div>${sp.agents.map(a=>`<div class="step-item"><strong>${esc(a.label)}</strong><div class="step-meta">${esc(a.name)}.md</div><div>${esc(a.description)}</div></div>`).join('')}</div>
+    <div><div class="kpi-label" style="margin-bottom:6px;">Departments (${sp.departments.length})</div>${sp.departments.map(d=>`<div class="step-item"><strong>${esc(d.label)}</strong><div class="step-meta">Checklist: ${d.checklist.length} items</div><div>${esc(d.description)}</div></div>`).join('')}</div>
+    <div><div class="kpi-label" style="margin-bottom:6px;">Skills (${sp.skills.length})</div>${sp.skills.map(s=>`<div class="step-item"><strong>${esc(s.name)}</strong><div class="step-meta">SKILL.md</div><div>${esc(s.description)}</div></div>`).join('')}</div>
+  </div>`;
+}
+
+function renderCycle(cycle) {
+  if (!cycle) return;
+  $('cycleStatusBadge').textContent = cycle.status;
+  $('cycleStatusBadge').className = 'badge ' + badgeClass(cycle.status);
+  $('briefingPre').textContent = cycle.daily_report_markdown || '';
+
+  const depts = [
+    ['Research Department', cycle.research],
+    ['Backtesting Department', cycle.backtest],
+    ['Execution Department', cycle.execution],
+  ];
+  $('deptGrid').innerHTML = depts.map(([title, dr]) => {
+    if (!dr) return `<div class="card"><h3>${title} <span class="badge badge-amber">SKIPPED</span></h3><div class="empty">Halted by earlier gate or kill switch.</div></div>`;
+    const stepsHtml = dr.steps.map(s => {
+      const evHtml = (s.evidence || []).map(e => `<span class="badge ${e.passed?'badge-green':'badge-red'}">${esc(e.check)}: ${e.passed?'PASS':'FAIL'}</span>`).join(' ');
+      return `<div class="step-item">
+        <div class="step-head">
+          <span class="step-role">R${s.round_num} · ${esc(s.role)}</span>
+          <span class="badge ${badgeClass(s.status)}">${esc(s.status)}</span>
+        </div>
+        <div class="step-meta">${esc(s.model)} · ${s.tokens_in + s.tokens_out} tok · $${Number(s.cost_usd).toFixed(4)}</div>
+        <div style="margin-top:4px;color:#cbd5e1;">${esc(s.summary)}</div>
+        ${evHtml ? `<div class="ev-row">${evHtml}</div>` : ''}
+      </div>`;
+    }).join('');
+    return `<div class="card">
+      <h3>${title} <span class="badge ${badgeClass(dr.final_status)}">${esc(dr.final_status)}</span></h3>
+      <div class="step-meta">Rounds: ${dr.rounds_executed} · Dev: ${esc(dr.developer_model)} · Tester: ${esc(dr.tester_model)} · Analyser: ${esc(dr.analyser_model)} · Independent: <strong>${dr.independent_models_used?'YES':'NO'}</strong></div>
+      ${stepsHtml}
+    </div>`;
+  }).join('');
+
+  if (cycle.backtest_report) renderBacktest(cycle.backtest_report);
+}
+
+function renderBacktest(bt) {
+  if (!bt) return;
+  $('btBadges').innerHTML = [
+    ['Determinism', bt.determinism_passed],
+    ['Future-Invariant', bt.future_invariance_passed],
+    ['PIT Universe', bt.pit_membership_used],
+  ].map(([k, ok]) => `<span class="badge ${ok?'badge-green':'badge-red'}">${k}: ${ok?'PASS':'FAIL'}</span>`).join(' ');
+
+  const f = bt.full_period, ins = bt.in_sample, h = bt.unseen_holdout, nv = bt.no_veto_comparison;
+  $('btMetricsGrid').innerHTML = [
+    ['Full Period Return', `${f.total_return_pct>=0?'+':''}${f.total_return_pct.toFixed(2)}%`, `Bench ${f.benchmark_return_pct.toFixed(2)}% · Sharpe ${f.sharpe_ratio.toFixed(2)}`],
+    ['Unseen Holdout', `${h.total_return_pct>=0?'+':''}${h.total_return_pct.toFixed(2)}%`, `Bench ${h.benchmark_return_pct.toFixed(2)}% · ${h.start_date} → ${h.end_date}`],
+    ['In-Sample Return', `${ins.total_return_pct>=0?'+':''}${ins.total_return_pct.toFixed(2)}%`, `Sharpe ${ins.sharpe_ratio.toFixed(2)} · Max DD ${ins.max_drawdown_pct.toFixed(2)}%`],
+    ['Max Drawdown', `${f.max_drawdown_pct.toFixed(2)}%`, `Bench DD ${f.benchmark_max_drawdown_pct.toFixed(2)}%`],
+    ['Indian Costs Paid', fmtInr(f.total_costs_inr), `${f.total_trades} trades · ${f.avg_turnover_pct.toFixed(1)}% avg TO`],
+    ['AI Veto Effect', `${bt.vetoed_symbols.length} vetoed`, nv ? `No-veto: ${nv.total_return_pct.toFixed(2)}%` : 'EWMA vol ' + bt.latest_ewma_vol_pct.toFixed(1) + '%'],
+  ].map(([l, v, s]) => `<div class="card"><div class="kpi-label">${l}</div><div class="kpi-value">${v}</div><div class="kpi-sub">${s}</div></div>`).join('');
+
+  // Render clean inline SVG equity curve
+  const pts = bt.equity_curve || [];
+  if (pts.length < 2) return;
+  const W = 980, H = 290, padL = 62, padR = 20, padT = 20, padB = 34;
+  const vals = pts.flatMap(p => [p.equity, p.benchmark]);
+  const minV = Math.min(...vals) * 0.97, maxV = Math.max(...vals) * 1.03;
+  const sx = (i) => padL + (i / (pts.length - 1)) * (W - padL - padR);
+  const sy = (v) => padT + (1 - (v - minV) / Math.max(maxV - minV, 1)) * (H - padT - padB);
+  const eqPath = pts.map((p, i) => `${i===0?'M':'L'}${sx(i).toFixed(1)},${sy(p.equity).toFixed(1)}`).join(' ');
+  const bnPath = pts.map((p, i) => `${i===0?'M':'L'}${sx(i).toFixed(1)},${sy(p.benchmark).toFixed(1)}`).join(' ');
+  const holdIdx = pts.findIndex(p => p.segment === 'unseen_holdout');
+  const holdX = holdIdx > 0 ? sx(holdIdx) : W;
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => {
+    const val = minV + f * (maxV - minV);
+    const y = sy(val);
+    return `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="#202a3d" stroke-dasharray="3,4"/>
+            <text x="${padL-8}" y="${y+4}" text-anchor="end" font-size="10" fill="#8fa0bd" font-family="monospace">₹${Math.round(val/1000)}k</text>`;
+  }).join('');
+
+  $('chartContainer').innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:310px;">
+    <rect x="${holdX}" y="${padT}" width="${W-padR-holdX}" height="${H-padT-padB}" fill="rgba(245,158,11,0.08)"/>
+    ${holdIdx>0 ? `<line x1="${holdX}" y1="${padT}" x2="${holdX}" y2="${H-padB}" stroke="#f59e0b" stroke-dasharray="4,4"/><text x="${holdX+6}" y="${padT+14}" font-size="10" fill="#fcd34d" font-weight="700">UNSEEN HOLDOUT (Single-Use)</text>`:''}
+    ${yTicks}
+    <path d="${bnPath}" fill="none" stroke="#64748b" stroke-width="1.8" stroke-dasharray="5,4"/>
+    <path d="${eqPath}" fill="none" stroke="#38bdf8" stroke-width="2.4"/>
+    <text x="${padL}" y="${H-10}" font-size="10" fill="#8fa0bd" font-family="monospace">${pts[0].date}</text>
+    <text x="${W-padR}" y="${H-10}" text-anchor="end" font-size="10" fill="#8fa0bd" font-family="monospace">${pts[pts.length-1].date}</text>
+    <rect x="${padL+8}" y="${padT+4}" width="12" height="3" fill="#38bdf8"/><text x="${padL+25}" y="${padT+9}" font-size="10" fill="#e6ecf5">Momentum + EWMA Vol (${bt.checksum})</text>
+    <rect x="${padL+235}" y="${padT+4}" width="12" height="3" fill="#64748b"/><text x="${padL+252}" y="${padT+9}" font-size="10" fill="#94a3b8">NIFTY 100 Benchmark</text>
+  </svg>`;
+}
+
+function renderApprovals(items) {
+  if (!items.length) {
+    $('approvalsBody').innerHTML = '<div class="empty">No approval requests in queue. Run a firm cycle to generate proposals.</div>';
+    return;
+  }
+  $('approvalsBody').innerHTML = `<table><thead><tr><th>ID / Kind</th><th>Title &amp; Sources</th><th>Gate Checks</th><th>Status</th><th>Owner Action</th></tr></thead><tbody>` +
+    items.map(it => {
+      let checks = '-';
+      if (it.gate_result) {
+        const entries = Object.entries(it.gate_result.checks);
+        const passed = entries.filter(([,ok]) => ok).length;
+        const okAll = passed === entries.length;
+        const pills = entries.map(([k,ok])=>`<span class="badge ${ok?'badge-green':'badge-red'}" style="margin:2px;">${esc(k)}</span>`).join('');
+        checks = `<details class="gate-details"><summary><span class="badge ${okAll?'badge-green':'badge-red'}">${passed}/${entries.length} ${okAll?'PASS':'FAIL'} ▾</span></summary><div style="margin-top:6px;">${pills}</div></details>`;
+      }
+      const cites = (it.sources || []).slice(0, 3).map(s => `<div class="step-meta">[${s.index}] ${esc(s.tool)} ${esc(s.query)} (${esc(s.source)}, as of ${esc(s.as_of)})</div>`).join('');
+      const acts = it.status === 'PENDING'
+        ? (it.kind === 'order'
+            ? `<button class="btn-approve" onclick="decideApproval('${it.approval_id}', true)">Approve &amp; Execute</button> <button class="btn-danger-outline" onclick="decideApproval('${it.approval_id}', false)">Reject</button>`
+            : `<button onclick="decideApproval('${it.approval_id}', false)">Acknowledge / Close</button>`)
+        : `<span class="step-meta">${esc(it.decision_note || it.decided_by || '')}</span>`;
+      return `<tr>
+        <td><div style="font-family:var(--mono);font-size:11px;">${esc(it.approval_id)}</div><span class="badge badge-blue">${esc(it.kind)}</span></td>
+        <td><strong>${esc(it.title)}</strong><div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(it.reason)}</div>${cites}</td>
+        <td style="max-width:260px;">${checks}</td>
+        <td><span class="badge ${badgeClass(it.status)}">${esc(it.status)}</span></td>
+        <td style="white-space:nowrap;">${acts}</td>
+      </tr>`;
+    }).join('') + '</tbody></table>';
+}
+
+function renderFills(fills) {
+  if (!fills.length) {
+    $('fillsBody').innerHTML = '<div class="empty">No paper fills executed yet.</div>';
+    return;
+  }
+  $('fillsBody').innerHTML = `<table><thead><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Fill Px</th><th>Charges</th><th>Slippage</th></tr></thead><tbody>` +
+    fills.map(f => `<tr>
+      <td><strong>${esc(f.symbol)}</strong></td>
+      <td><span class="badge ${f.side==='BUY'?'badge-green':'badge-amber'}">${esc(f.side)}</span></td>
+      <td style="font-family:var(--mono)">${f.quantity}</td>
+      <td style="font-family:var(--mono)">${fmtInr(f.fill_price)}</td>
+      <td style="font-family:var(--mono)">${fmtInr(f.total_charges_inr)}</td>
+      <td style="font-family:var(--mono)">${f.slippage_bps} bps</td>
+    </tr>`).join('') + '</tbody></table>';
+}
+
+async function loadAudit() {
+  const data = await api('/api/audit?limit=80');
+  $('auditIntegrityBadge').textContent = data.integrity.ok ? `VALID (${data.integrity.count})` : 'CHAIN BROKEN';
+  $('auditIntegrityBadge').className = 'badge ' + (data.integrity.ok ? 'badge-green' : 'badge-red');
+  $('auditBody').innerHTML = `<table><thead><tr><th>Seq</th><th>Time (UTC)</th><th>Actor</th><th>Event</th><th>Severity</th><th>Hash</th></tr></thead><tbody>` +
+    data.events.map(e => `<tr>
+      <td style="font-family:var(--mono)">${e.seq}</td>
+      <td style="font-family:var(--mono);font-size:11px;">${esc(e.timestamp.slice(11,19))}</td>
+      <td>${esc(e.actor)}</td>
+      <td><strong>${esc(e.event_type)}</strong><div class="step-meta">${esc(JSON.stringify(e.payload).slice(0,120))}</div></td>
+      <td><span class="badge ${badgeClass(e.severity==='INFO'?'OK':e.severity)}">${esc(e.severity)}</span></td>
+      <td style="font-family:var(--mono);font-size:11px;">${esc(e.entry_hash.slice(0,12))}…</td>
+    </tr>`).join('') + '</tbody></table>';
+}
+
+async function loadAll() {
+  try {
+    const [st, apr, fills, lc, lb] = await Promise.all([
+      api('/api/status'),
+      api('/api/approvals'),
+      api('/api/fills'),
+      api('/api/cycle/latest'),
+      api('/api/backtest/latest'),
+    ]);
+    renderStatus(st);
+    renderApprovals(apr.items);
+    renderFills(fills.fills);
+    if (lc.cycle) renderCycle(lc.cycle);
+    if (lb.backtest) renderBacktest(lb.backtest);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function runFirmCycle() {
+  $('btnRunCycle').disabled = true;
+  try {
+    const res = await api('/api/cycle/run', {
+      method: 'POST',
+      body: JSON.stringify({
+        goal: $('goalInput').value,
+        simulate_research_first_draft_defect: $('chkRework').checked,
+      }),
+    });
+    renderCycle(res);
+    await loadAll();
+    await loadAudit();
+    toast(`Cycle ${res.status} — ${res.proposed_approvals.length} order(s) awaiting Owner approval`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    $('btnRunCycle').disabled = false;
+  }
+}
+
+async function runBacktest() {
+  try {
+    const rep = await api('/api/backtest/run', { method: 'POST' });
+    renderBacktest(rep);
+    switchTab('backtest');
+    toast(`Backtest complete (checksum ${rep.checksum})`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function decideApproval(id, approve) {
+  try {
+    const res = await api(`/api/approvals/${id}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ approve, note: approve ? 'Owner approved via Dashboard' : 'Owner rejected via Dashboard' }),
+    });
+    toast(`${res.approval_id} → ${res.status}`);
+    await loadAll();
+    await loadAudit();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function triggerKill() {
+  try {
+    const st = await api('/api/kill-switch/trigger', {
+      method: 'POST',
+      body: JSON.stringify({ reason: 'Owner pressed Emergency Kill Switch in Web Dashboard' }),
+    });
+    toast(`KILL SWITCH ARMED — cancelled ${st.cancelled_pending_orders} pending order(s). Holdings untouched.`, true);
+    await loadAll();
+    await loadAudit();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function resetKill() {
+  if (!confirm('Confirm Owner Reset: You have verified data, limits, and broker state are safe to resume?')) return;
+  try {
+    await api('/api/kill-switch/reset', {
+      method: 'POST',
+      body: JSON.stringify({ note: 'Owner verified safe via Dashboard' }),
+    });
+    toast('Kill Switch DISARMED by Owner');
+    await loadAll();
+    await loadAudit();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function openCloseAllModal() { $('closeConfirmInput').value = ''; $('closeAllModal').classList.remove('hidden'); }
+function closeCloseAllModal() { $('closeAllModal').classList.add('hidden'); }
+
+async function confirmCloseAll() {
+  try {
+    const res = await api('/api/positions/close-all', {
+      method: 'POST',
+      body: JSON.stringify({ confirmation: $('closeConfirmInput').value }),
+    });
+    closeCloseAllModal();
+    toast(`Closed ${res.closed_count} position(s).`);
+    await loadAll();
+    await loadAudit();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+loadAll().then(loadAudit);
+</script>
+</body>
+</html>

@@ -52,9 +52,23 @@ class KillSwitch:
         self._on_trigger_cancel_pending = cb
 
     def _write_state(self, state: KillSwitchState) -> None:
+        import os
+
         tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            os.write(fd, state.model_dump_json(indent=2).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
         tmp.replace(self.state_path)
+        os.chmod(self.state_path, 0o600)
 
     def get_state(self) -> KillSwitchState:
         """Read switch state from disk. Fail-closed on ANY error or corruption."""

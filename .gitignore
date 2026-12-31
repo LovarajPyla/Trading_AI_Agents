@@ -6,10 +6,13 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/kill_switch.state
+data/audit_anchors.jsonl
 data/*.tmp
 dist/
 build/

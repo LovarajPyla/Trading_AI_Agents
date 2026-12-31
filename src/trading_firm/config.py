@@ -1,17 +1,21 @@
-"""Configuration loader for firm.yaml, models.yaml, and environment overrides."""
+"""Configuration loader for firm.yaml, models.yaml, dated cost schedules, and Decimal limits."""
 
 from __future__ import annotations
 
 import os
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
 
+from trading_firm.domain.costs import validate_cost_schedules
+from trading_firm.domain.types import CostSchedule, RiskLimits
+
 
 def find_project_root(start: Path | None = None) -> Path:
-    """Walk upward from `start` (or this file) to locate config/firm.yaml."""
     env_root = os.environ.get("TRADING_FIRM_ROOT")
     if env_root:
         return Path(env_root).resolve()
@@ -26,26 +30,37 @@ class FirmSection(BaseModel):
     name: str = "AI Trading Firm (V1 Paper)"
     market: str = "NSE_CASH"
     universe: str = "NIFTY_100_PIT"
-    mode: Literal["paper"] = "paper"
-    initial_capital_inr: float = 1_000_000.0
+    mode: Literal["paper", "live"] = "paper"
+    live_acknowledged: bool = False
+    initial_capital_inr: str = "1000000.00"
     db_path: str = "data/trading_firm.db"
     kill_switch_file: str = "data/kill_switch.state"
+    audit_anchor_file: str = "data/audit_anchors.jsonl"
     specs_dir: str = "specs"
     timezone: str = "Asia/Kolkata"
 
 
 class RiskLimitsConfig(BaseModel):
-    max_risk_per_trade_pct: float = 0.5
-    max_position_pct: float = 10.0
-    max_daily_loss_pct: float = 2.0
-    max_peak_drawdown_pct: float = 10.0
+    max_risk_per_trade_pct: Decimal = Decimal("0.5")
+    max_position_pct: Decimal = Decimal("10.0")
+    max_order_value_inr: Decimal = Decimal("200000.00")
+    max_daily_loss_pct: Decimal = Decimal("2.0")
+    max_peak_drawdown_pct: Decimal = Decimal("10.0")
     allow_fno: bool = False
     allow_leverage: bool = False
     max_orders_per_second: int = 5
     max_orders_per_day: int = 25
     max_data_age_seconds: int = 86400
-    max_price_deviation_pct: float = 5.0
+    max_price_deviation_pct: Decimal = Decimal("5.0")
+    default_price_band_pct: Decimal = Decimal("20.0")
+    price_bands_pct: dict[str, Decimal] = Field(default_factory=dict)
+    enforce_market_hours: bool = False
+    market_open_ist: str = "09:15"
+    market_close_ist: str = "15:30"
+    holidays: list[str] = Field(default_factory=list)
+    max_reconcile_age_seconds: int = 3600
     auto_trip_on_error_count: int = 3
+    auto_trip_error_window_seconds: int = 300
     require_owner_approval: bool = True
 
 
@@ -75,6 +90,21 @@ class CostModelConfig(BaseModel):
     slippage_bps: float = 10.0
 
 
+class CostScheduleConfig(BaseModel):
+    name: str
+    effective_from: date
+    effective_to: date | None = None
+    brokerage_pct: Decimal = Decimal("0.0")
+    brokerage_flat_inr: Decimal = Decimal("0.00")
+    stt_delivery_buy_pct: Decimal = Decimal("0.1")
+    stt_delivery_sell_pct: Decimal = Decimal("0.1")
+    exchange_txn_pct: Decimal = Decimal("0.00297")
+    sebi_turnover_pct: Decimal = Decimal("0.0001")
+    stamp_duty_buy_pct: Decimal = Decimal("0.015")
+    gst_pct: Decimal = Decimal("18.0")
+    slippage_bps: Decimal = Decimal("10.0")
+
+
 class GovernanceConfig(BaseModel):
     max_rework_rounds: int = 2
     max_steps_per_agent: int = 8
@@ -99,14 +129,13 @@ class ModelsConfig(BaseModel):
     def for_role(self, role: str) -> RoleModelConfig:
         cfg = self.roles.get(role)
         if cfg is None:
-            return RoleModelConfig(provider=self.default_provider, model=f"{self.default_provider}-default")
+            return RoleModelConfig(
+                provider=self.default_provider, model=f"{self.default_provider}-default"
+            )
         return cfg
 
     def models_are_independent(self, role_a: str, role_b: str) -> bool:
-        """True when two roles use distinct model identifiers (PDF Part 2 anti-groupthink rule)."""
-        a = self.for_role(role_a)
-        b = self.for_role(role_b)
-        return a.model != b.model
+        return self.for_role(role_a).model != self.for_role(role_b).model
 
 
 class FirmConfig(BaseModel):
@@ -115,6 +144,7 @@ class FirmConfig(BaseModel):
     risk_limits: RiskLimitsConfig = Field(default_factory=RiskLimitsConfig)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
     costs: CostModelConfig = Field(default_factory=CostModelConfig)
+    cost_schedules: list[CostScheduleConfig] = Field(default_factory=list)
     governance: GovernanceConfig = Field(default_factory=GovernanceConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
 
@@ -134,8 +164,81 @@ class FirmConfig(BaseModel):
         return self.resolve_path(self.firm.kill_switch_file)
 
     @property
+    def audit_anchor_path(self) -> Path:
+        env_path = os.environ.get("TRADING_FIRM_AUDIT_ANCHOR_FILE", "").strip()
+        if env_path:
+            return self.resolve_path(env_path)
+        return self.resolve_path(self.firm.audit_anchor_file)
+
+    @property
     def specs_path(self) -> Path:
         return self.resolve_path(self.firm.specs_dir)
+
+    def to_decimal_capital(self) -> Decimal:
+        return Decimal(str(self.firm.initial_capital_inr))
+
+    def to_domain_risk_limits(self) -> RiskLimits:
+        rl = self.risk_limits
+        return RiskLimits(
+            max_risk_per_trade_pct=Decimal(str(rl.max_risk_per_trade_pct)),
+            max_position_pct=Decimal(str(rl.max_position_pct)),
+            max_order_value_inr=Decimal(str(rl.max_order_value_inr)),
+            max_daily_loss_pct=Decimal(str(rl.max_daily_loss_pct)),
+            max_peak_drawdown_pct=Decimal(str(rl.max_peak_drawdown_pct)),
+            allow_fno=rl.allow_fno,
+            allow_leverage=rl.allow_leverage,
+            max_orders_per_second=rl.max_orders_per_second,
+            max_orders_per_day=rl.max_orders_per_day,
+            max_data_age_seconds=rl.max_data_age_seconds,
+            max_price_deviation_pct=Decimal(str(rl.max_price_deviation_pct)),
+            default_price_band_pct=Decimal(str(rl.default_price_band_pct)),
+            price_bands_pct={k: Decimal(str(v)) for k, v in rl.price_bands_pct.items()},
+            enforce_market_hours=rl.enforce_market_hours,
+            market_open_ist=rl.market_open_ist,
+            market_close_ist=rl.market_close_ist,
+            holidays=frozenset(date.fromisoformat(h) for h in rl.holidays),
+            max_reconcile_age_seconds=rl.max_reconcile_age_seconds,
+            auto_trip_on_error_count=rl.auto_trip_on_error_count,
+            auto_trip_error_window_seconds=rl.auto_trip_error_window_seconds,
+            require_owner_approval=rl.require_owner_approval,
+        )
+
+    def to_domain_cost_schedules(self) -> tuple[CostSchedule, ...]:
+        if not self.cost_schedules:
+            c = self.costs
+            default = CostSchedule(
+                name="default_delivery",
+                effective_from=date(2000, 1, 1),
+                effective_to=None,
+                brokerage_pct=Decimal(str(c.brokerage_pct)),
+                brokerage_flat_inr=Decimal(str(c.brokerage_flat_inr)),
+                stt_delivery_buy_pct=Decimal(str(c.stt_delivery_pct)),
+                stt_delivery_sell_pct=Decimal(str(c.stt_delivery_pct)),
+                exchange_txn_pct=Decimal(str(c.exchange_txn_pct)),
+                sebi_turnover_pct=Decimal(str(c.sebi_turnover_pct)),
+                stamp_duty_buy_pct=Decimal(str(c.stamp_duty_buy_pct)),
+                gst_pct=Decimal(str(c.gst_pct)),
+                slippage_bps=Decimal(str(c.slippage_bps)),
+            )
+            return (default,)
+        converted = [
+            CostSchedule(
+                name=s.name,
+                effective_from=s.effective_from,
+                effective_to=s.effective_to,
+                brokerage_pct=Decimal(str(s.brokerage_pct)),
+                brokerage_flat_inr=Decimal(str(s.brokerage_flat_inr)),
+                stt_delivery_buy_pct=Decimal(str(s.stt_delivery_buy_pct)),
+                stt_delivery_sell_pct=Decimal(str(s.stt_delivery_sell_pct)),
+                exchange_txn_pct=Decimal(str(s.exchange_txn_pct)),
+                sebi_turnover_pct=Decimal(str(s.sebi_turnover_pct)),
+                stamp_duty_buy_pct=Decimal(str(s.stamp_duty_buy_pct)),
+                gst_pct=Decimal(str(s.gst_pct)),
+                slippage_bps=Decimal(str(s.slippage_bps)),
+            )
+            for s in self.cost_schedules
+        ]
+        return validate_cost_schedules(converted)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -151,7 +254,6 @@ def load_config(root_dir: Path | None = None) -> FirmConfig:
     models_raw = _read_yaml(root / "config" / "models.yaml")
 
     models_cfg = ModelsConfig.model_validate(models_raw) if models_raw else ModelsConfig()
-    # Allow quick env override for LLM provider without editing YAML
     env_provider = os.environ.get("TRADING_FIRM_LLM_PROVIDER")
     if env_provider in {"mock", "anthropic", "openai", "gemini", "openai_compat"}:
         models_cfg.default_provider = env_provider  # type: ignore[assignment]
@@ -164,6 +266,9 @@ def load_config(root_dir: Path | None = None) -> FirmConfig:
         risk_limits=RiskLimitsConfig.model_validate(firm_raw.get("risk_limits", {})),
         strategy=StrategyConfig.model_validate(firm_raw.get("strategy", {})),
         costs=CostModelConfig.model_validate(firm_raw.get("costs", {})),
+        cost_schedules=[
+            CostScheduleConfig.model_validate(s) for s in firm_raw.get("cost_schedules", [])
+        ],
         governance=GovernanceConfig.model_validate(firm_raw.get("governance", {})),
         models=models_cfg,
     )

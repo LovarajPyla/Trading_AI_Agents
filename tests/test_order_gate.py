@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -20,7 +20,7 @@ def _order(**overrides) -> OrderRequest:
         limit_price=2000.0,
         last_price=2000.0,
         stop_loss_price=1900.0,  # Rs 100 risk * 10 = Rs 1,000 = 0.1% of Rs 10L
-        data_timestamp=datetime.now(timezone.utc),
+        data_timestamp=datetime.now(UTC),
     )
     defaults.update(overrides)
     return OrderRequest(**defaults)
@@ -54,7 +54,7 @@ def test_rejects_position_cap_and_risk_per_trade(firm: TradingFirm) -> None:
 
 
 def test_rejects_stale_data_and_auto_trips_kill_switch(firm: TradingFirm) -> None:
-    old_ts = datetime.now(timezone.utc) - timedelta(days=3)
+    old_ts = datetime.now(UTC) - timedelta(days=3)
     res = firm.order_gate.validate(_order(data_timestamp=old_ts), owner_approved=True)
     assert res.allowed is False and res.checks["fresh_data"] is False
     assert firm.kill_switch.is_armed() is True

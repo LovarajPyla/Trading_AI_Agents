@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -20,14 +20,16 @@ app = typer.Typer(
 )
 console = Console()
 
+RootOpt = Annotated[Path | None, typer.Option(help="Project root directory")]
 
-def _load_firm(root: Optional[Path] = None) -> TradingFirm:
+
+def _load_firm(root: Path | None = None) -> TradingFirm:
     cfg = load_config(root)
     return TradingFirm(cfg)
 
 
 @app.command()
-def status(root: Optional[Path] = typer.Option(None, help="Project root directory")) -> None:
+def status(root: RootOpt = None) -> None:
     """Show live firm status, Kill Switch state, portfolio, budgets, and audit integrity."""
     firm = _load_firm(root)
     st = firm.get_status()
@@ -59,7 +61,7 @@ def run_cycle(
         "--simulate-rework",
         help="Inject a first-draft defect in Research to demonstrate the Tester -> Developer rework loop",
     ),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """Run a complete CEO -> Research -> Backtest -> Execution -> Owner Approval Queue cycle."""
     firm = _load_firm(root)
@@ -90,7 +92,7 @@ def run_cycle(
 
 
 @app.command()
-def backtest(root: Optional[Path] = typer.Option(None, help="Project root directory")) -> None:
+def backtest(root: RootOpt = None) -> None:
     """Run the deterministic NIFTY 100 momentum + EWMA backtest suite."""
     firm = _load_firm(root)
     rep = firm.run_backtest()
@@ -127,7 +129,7 @@ def backtest(root: Optional[Path] = typer.Option(None, help="Project root direct
 
 
 @app.command()
-def approvals(root: Optional[Path] = typer.Option(None, help="Project root directory")) -> None:
+def approvals(root: RootOpt = None) -> None:
     """List pending Owner approval requests."""
     firm = _load_firm(root)
     items = firm.approvals.list_items(limit=50)
@@ -146,7 +148,7 @@ def approvals(root: Optional[Path] = typer.Option(None, help="Project root direc
 def approve(
     approval_id: str = typer.Argument(..., help="Approval ID to approve and execute via Order Gate"),
     note: str = typer.Option("Approved by Owner via CLI", help="Approval note"),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """Owner-approve a pending order and execute it through the deterministic Order Gate."""
     firm = _load_firm(root)
@@ -158,7 +160,7 @@ def approve(
 def reject(
     approval_id: str = typer.Argument(..., help="Approval ID to reject"),
     note: str = typer.Option("Rejected by Owner via CLI", help="Rejection note"),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """Reject a pending approval item."""
     firm = _load_firm(root)
@@ -169,7 +171,7 @@ def reject(
 @app.command()
 def kill(
     reason: str = typer.Option("Manual Owner emergency stop", help="Reason for arming kill switch"),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """TRIGGER the Owner Kill Switch (blocks new orders, cancels pending, stops agents; does NOT sell holdings)."""
     firm = _load_firm(root)
@@ -182,7 +184,7 @@ def kill(
 @app.command("reset-kill")
 def reset_kill(
     note: str = typer.Option("Owner verified safe to resume", help="Verification note"),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """RESET the Kill Switch (Owner only)."""
     firm = _load_firm(root)
@@ -193,7 +195,7 @@ def reset_kill(
 @app.command("close-all")
 def close_all(
     confirm: str = typer.Option(..., help="Type 'CONFIRM CLOSE ALL' to liquidate all paper holdings"),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """Separate Owner-confirmed action to liquidate all open paper positions."""
     firm = _load_firm(root)
@@ -204,7 +206,7 @@ def close_all(
 @app.command()
 def audit(
     limit: int = typer.Option(25, help="Number of recent events to show"),
-    root: Optional[Path] = typer.Option(None, help="Project root directory"),
+    root: RootOpt = None,
 ) -> None:
     """Verify SHA-256 hash chain and print recent append-only audit log entries."""
     firm = _load_firm(root)

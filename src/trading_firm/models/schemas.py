@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
@@ -11,14 +11,14 @@ from pydantic import BaseModel, Field
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:12]}"
 
 
-class ActorType(str, Enum):
+class ActorType(StrEnum):
     OWNER = "owner"
     CEO = "ceo"
     RESEARCH_DEPT = "research_dept"
@@ -28,7 +28,7 @@ class ActorType(str, Enum):
     SYSTEM = "system"
 
 
-class RoleName(str, Enum):
+class RoleName(StrEnum):
     CEO = "ceo"
     PLANNER = "planner"
     DEVELOPER = "developer"
@@ -37,13 +37,13 @@ class RoleName(str, Enum):
     AUTHORISER = "authoriser"
 
 
-class DepartmentName(str, Enum):
+class DepartmentName(StrEnum):
     RESEARCH = "research"
     BACKTEST = "backtest"
     EXECUTION = "execution"
 
 
-class GateStatus(str, Enum):
+class GateStatus(StrEnum):
     PASS = "PASS"
     FAIL = "FAIL"
     CONDITIONAL = "CONDITIONAL"
@@ -54,12 +54,12 @@ class GateStatus(str, Enum):
     BLOCKED_BUDGET = "BLOCKED_BUDGET"
 
 
-class OrderSide(str, Enum):
+class OrderSide(StrEnum):
     BUY = "BUY"
     SELL = "SELL"
 
 
-class InstrumentType(str, Enum):
+class InstrumentType(StrEnum):
     EQUITY_CASH = "EQUITY_CASH"
     FUTURES = "FUTURES"
     OPTIONS = "OPTIONS"

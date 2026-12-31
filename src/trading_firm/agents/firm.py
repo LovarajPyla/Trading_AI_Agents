@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from trading_firm.adapters.calendar_yaml import load_market_calendar
 from trading_firm.agents.ceo import CEOAgent
 from trading_firm.agents.control_view import (
     parse_signed_approval,
@@ -29,6 +30,11 @@ from trading_firm.control.injection_guard import sanitize_untrusted_text
 from trading_firm.data.citations import SourceRegistry
 from trading_firm.data.store import MarketDataStore
 from trading_firm.domain.auth import compute_order_digest
+from trading_firm.domain.calendar import (
+    CalendarCoverageError,
+    MarketCalendar,
+    check_eod_freshness,
+)
 from trading_firm.domain.kill_switch import KillSwitchTrippedError
 from trading_firm.domain.order_gate import OrderRejectedError
 from trading_firm.domain.types import (
@@ -53,6 +59,7 @@ from trading_firm.models.schemas import (
     PortfolioSnapshot,
     new_id,
 )
+from trading_firm.ports.clock import ClockPort
 from trading_firm.strategy.backtester import run_backtest_suite
 
 
@@ -65,9 +72,12 @@ class TradingFirm:
         *,
         root_dir: Path | None = None,
         owner_public_key_b64: str | None = None,
+        clock: ClockPort | None = None,
+        calendar: MarketCalendar | None = None,
     ) -> None:
         self.config = config or load_config(root_dir)
         self.specs = SpecCatalog(self.config.specs_path)
+        self.calendar: MarketCalendar = calendar or load_market_calendar(self.config.calendar_path)
 
         # Market data store (auto-seeded deterministically if empty; replaced in Slice 5 / F6)
         self.data_store = MarketDataStore(self.config.db_file)
@@ -76,14 +86,17 @@ class TradingFirm:
         # Single hardened control plane — sole BrokerPort lives privately inside order_gate.
         self.control_plane = build_control_plane(
             self.config,
+            clock=clock,
             known_symbols=frozenset(self.data_store.get_known_symbols()),
             owner_public_key_b64=owner_public_key_b64,
         )
+        clk = self.control_plane.clock
         self.audit_log = self.control_plane.audit_log
         self.approvals = ApprovalQueue(
             self.config.db_file,
             self.audit_log,
             timeout_hours=self.config.governance.approval_timeout_hours,
+            clock=clk,
         )
         # Cancel pending approvals automatically whenever the kill switch trips.
         self.control_plane.kill_switch_service.set_cancel_pending_callback(
@@ -94,10 +107,10 @@ class TradingFirm:
         self._kill_switch_trigger = self.control_plane.kill_switch_trigger
         self._owner_handle = self.control_plane.owner_handle
         self.order_gate = self.control_plane.order_gate
-        self.budgets = BudgetTracker(self.config.governance, self.audit_log)
+        self.budgets = BudgetTracker(self.config.governance, self.audit_log, clock=clk)
 
         # Issue least-privilege CEO actor token (TRIGGER_KILL_SWITCH only — never RESET/APPROVE).
-        now = self.control_plane.clock.now_utc()
+        now = clk.now_utc()
         ceo_actor = self.control_plane.token_service.issue(
             actor_id="ceo",
             role=ActorRole.CEO,
@@ -123,6 +136,7 @@ class TradingFirm:
             kill_switch=self.kill_switch,
             budgets=self.budgets,
             audit_log=self.audit_log,
+            clock=clk,
         )
         self.last_cycle: FirmCycleResult | None = None
         self.last_backtest: BacktestReport | None = None
@@ -212,18 +226,28 @@ class TradingFirm:
         note: str = "",
         signed_approval: dict[str, Any] | None = None,
     ) -> ApprovalItem:
-        decided = self.approvals.decide(
-            approval_id, ActorType.OWNER, approve=approve, note=note
-        )
-        if not approve or decided.kind != "order" or decided.order is None:
-            return decided
+        if not approve:
+            return self.approvals.decide(
+                approval_id, ActorType.OWNER, approve=False, note=note
+            )
 
-        dom_order = to_domain_order(decided.order)
+        existing = self.approvals.get(approval_id)
+        if existing is None:
+            raise KeyError(f"Approval item '{approval_id}' not found")
+        if existing.status != "PENDING":
+            raise ValueError(f"Approval item '{approval_id}' is already {existing.status}")
+        if existing.kind != "order" or existing.order is None:
+            return self.approvals.decide(
+                approval_id, ActorType.OWNER, approve=True, note=note
+            )
+
+        # Build and VERIFY Ed25519 owner signature BEFORE marking approval APPROVED (B6).
+        dom_order = to_domain_order(existing.order)
         now = self.control_plane.clock.now_utc()
         if signed_approval is not None:
             approved = parse_signed_approval(signed_approval, dom_order)
-        elif self._owner_handle.approval_signer is not None:
-            # Explicit local paper-dev convenience ONLY when no external owner public key is set.
+        elif self._owner_handle.approval_signer is not None and self.config.firm.allow_dev_self_sign:
+            # Explicit paper-only convenience flag (forbidden in live mode); audited loudly.
             approved = self._owner_handle.approval_signer.sign_approval(
                 approval_id=approval_id,
                 order=dom_order,
@@ -234,10 +258,37 @@ class TradingFirm:
                 mode=self.control_plane.mode,
                 account=self.control_plane.account_id,
             )
+            self.audit_log.append(
+                DomainEvent(
+                    event_type="dev_self_signed_approval",
+                    actor_id=self._owner_handle.actor.identity.actor_id,
+                    actor_role=ActorRole.OWNER,
+                    payload={"approval_id": approval_id, "mode": self.control_plane.mode},
+                    severity="WARNING",
+                    run_id=existing.run_id,
+                )
+            )
         else:
             raise PermissionError(
                 "Owner-signed Ed25519 approval envelope is required (server holds public key only)."
             )
+
+        sig_ok, sig_err = self._owner_handle.approval_verifier.verify(approved, now)
+        if not sig_ok:
+            self.audit_log.append(
+                DomainEvent(
+                    event_type="approval_signature_rejected",
+                    actor_id="control_layer",
+                    actor_role=ActorRole.CONTROL_LAYER,
+                    payload={"approval_id": approval_id, "reason": sig_err},
+                    severity="CRITICAL",
+                    run_id=existing.run_id,
+                )
+            )
+            raise PermissionError(f"Invalid owner approval signature: {sig_err}")
+
+        # Signature verified -> now record APPROVED transition.
+        self.approvals.decide(approval_id, ActorType.OWNER, approve=True, note=note)
 
         # Ensure reconciliation is fresh for the latest known positions before checking gate
         snap = self.order_gate.get_snapshot()
@@ -390,6 +441,111 @@ class TradingFirm:
             return res
 
         latest_date, latest_prices = self.data_store.get_latest_prices()
+        latest_bar_day = date.fromisoformat(latest_date)
+        now_for_freshness = self.control_plane.clock.now_utc()
+        try:
+            fresh_ok, stale_reason, expected_session = check_eod_freshness(
+                latest_bar_date=latest_bar_day,
+                now_utc=now_for_freshness,
+                calendar=self.calendar,
+                lookahead_days=30,
+            )
+        except CalendarCoverageError as exc:
+            msg = str(exc)
+            self.audit_log.append(
+                DomainEvent(
+                    event_type="calendar_coverage_blocked",
+                    actor_id="control_layer",
+                    actor_role=ActorRole.CONTROL_LAYER,
+                    payload={"error": msg, "market_id": self.calendar.market_id},
+                    run_id=run_id,
+                    severity="CRITICAL",
+                )
+            )
+            if self.config.firm.mode == "live":
+                self._kill_switch_trigger.trigger(
+                    self.control_plane.control_actor,
+                    f"Auto-tripped: {msg}",
+                    source="auto_risk",
+                    run_id=run_id,
+                )
+            report_md = self.ceo.compose_daily_report(
+                goal=goal,
+                run_id=run_id,
+                status="BLOCKED_CALENDAR_COVERAGE",
+                research=None,
+                backtest=None,
+                execution=None,
+                report=self.last_backtest,
+                approvals=[],
+                escalations=[msg],
+                citations=citations,
+            )
+            res = FirmCycleResult(
+                run_id=run_id,
+                goal=goal,
+                finished_at=now_for_freshness,
+                status="BLOCKED_CALENDAR_COVERAGE",
+                kill_switch_armed=self.kill_switch.is_armed(),
+                escalations=[msg],
+                daily_report_markdown=report_md,
+                sources=citations.all(),
+            )
+            self.last_cycle = res
+            return res
+
+        if not fresh_ok:
+            self.audit_log.append(
+                DomainEvent(
+                    event_type="stale_market_data_blocked",
+                    actor_id="control_layer",
+                    actor_role=ActorRole.CONTROL_LAYER,
+                    payload={
+                        "latest_bar_date": latest_date,
+                        "expected_session": expected_session.isoformat(),
+                        "reason": stale_reason,
+                    },
+                    run_id=run_id,
+                    severity="CRITICAL" if self.config.firm.mode == "live" else "WARNING",
+                )
+            )
+            if self.config.firm.mode == "live":
+                self._kill_switch_trigger.trigger(
+                    self.control_plane.control_actor,
+                    f"Auto-tripped: {stale_reason}",
+                    source="auto_risk",
+                    run_id=run_id,
+                )
+            report_md = self.ceo.compose_daily_report(
+                goal=goal,
+                run_id=run_id,
+                status="BLOCKED_STALE_DATA",
+                research=None,
+                backtest=None,
+                execution=None,
+                report=self.last_backtest,
+                approvals=[],
+                escalations=[
+                    f"Refusing to propose orders: {stale_reason} "
+                    f"(data as of {latest_date}, expected {expected_session.isoformat()})"
+                ],
+                citations=citations,
+            )
+            res = FirmCycleResult(
+                run_id=run_id,
+                goal=goal,
+                finished_at=now_for_freshness,
+                status="BLOCKED_STALE_DATA",
+                kill_switch_armed=self.kill_switch.is_armed(),
+                escalations=[stale_reason],
+                daily_report_markdown=report_md,
+                sources=citations.all(),
+            )
+            self.last_cycle = res
+            return res
+
+        # True timestamp of the market price bar actually used (NEVER now_utc!) — B1
+        bar_data_timestamp = self.calendar.session_close_utc(latest_bar_day)
         dec_prices = to_decimal_prices(latest_prices)
         announcements = self.data_store.get_announcements()
         data_summary = self.data_store.summary()
@@ -578,7 +734,6 @@ class TradingFirm:
             equity = float(snap.equity_inr)
             held_qty = {p.symbol: p.quantity for p in snap.positions}
             target_weights = bt_report.latest_target_weights
-            now_utc = self.control_plane.clock.now_utc()
             orders: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
             veto_note = f" (vetoed: {', '.join(bt_report.vetoed_symbols)})" if bt_report.vetoed_symbols else ""
@@ -605,7 +760,7 @@ class TradingFirm:
                     limit_price=round(px, 2),
                     last_price=round(px, 2),
                     stop_loss_price=stop_px,
-                    data_timestamp=now_utc,
+                    data_timestamp=bar_data_timestamp,
                     reason=(
                         f"NIFTY 100 momentum rebalance target {w*100:.2f}% "
                         f"(EWMA vol {bt_report.latest_ewma_vol_pct:.2f}%){veto_note}"

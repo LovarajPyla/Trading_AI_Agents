@@ -237,6 +237,11 @@ class BacktestReport(BaseModel):
     holdout_start: str = ""
     holdout_status: str = "SEALED_UNUSED"
     holdout_contaminated: bool = False
+    holdout_reused_from_seal: bool = False
+    code_hash: str = ""
+    data_snapshot_hash: str = ""
+    veto_lag_days: int = 1
+    veto_expiry_days: int = 30
     in_sample_only: bool = False
     evaluated_at: str = ""
     future_invariance_passed: bool

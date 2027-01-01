@@ -19,6 +19,12 @@ from trading_firm.config import CostModelConfig, StrategyConfig
 from trading_firm.domain.costs import compute_india_equity_costs_decimal, resolve_cost_schedule
 from trading_firm.domain.holdout import HoldoutGuard, build_holdout_split
 from trading_firm.domain.types import CostSchedule, OrderSide
+from trading_firm.domain.veto import (
+    EMPTY_VETO_PROVIDER,
+    PointInTimeVetoProvider,
+    VetoEvent,
+    VetoProvider,
+)
 from trading_firm.models.schemas import BacktestMetrics, BacktestReport
 from trading_firm.ports.clock import ClockPort
 from trading_firm.strategy.costs import compute_india_equity_costs
@@ -150,7 +156,7 @@ def _simulate(
     *,
     initial_capital_inr: Decimal,
     max_position_pct: Decimal = Decimal("10.0"),
-    veto_symbols: set[str] | None = None,
+    veto_provider: VetoProvider | None = None,
     cost_schedules: tuple[CostSchedule, ...] | None = None,
     holdout_start: date | None = None,
 ) -> dict[str, Any]:
@@ -215,7 +221,7 @@ def _simulate(
                 d,
                 float(ewma_vol.iloc[i]),
                 strategy_cfg,
-                veto_symbols=veto_symbols,
+                veto_provider=veto_provider,
                 max_position_pct=max_position_pct,
             )
             if vetoed_hit:
@@ -390,32 +396,47 @@ def verify_future_invariance(
     *,
     initial_capital_inr: Decimal,
     max_position_pct: Decimal = Decimal("10.0"),
-    veto_symbols: set[str] | None = None,
+    veto_provider: VetoProvider | None = None,
     cost_schedules: tuple[CostSchedule, ...] | None = None,
     holdout_start: date | None = None,
 ) -> bool:
-    """Mutate future prices/benchmark after a cutoff date and verify ALL prior signals are unchanged."""
+    """Mutate future prices/benchmark AND add a future veto event after cutoff; verify prior signals unchanged."""
     base = _simulate(
         close_df, membership_df, benchmark, strategy_cfg, cost_cfg,
         initial_capital_inr=initial_capital_inr,
         max_position_pct=max_position_pct,
-        veto_symbols=veto_symbols,
+        veto_provider=veto_provider,
         cost_schedules=cost_schedules,
         holdout_start=holdout_start,
     )
     cutoff_idx = int(len(close_df) * 0.72)
     cutoff_date = str(close_df.index[cutoff_idx])
+    future_date = date.fromisoformat(str(close_df.index[min(cutoff_idx + 1, len(close_df) - 1)]))
 
     mutated_close = close_df.copy()
     mutated_close.iloc[cutoff_idx + 1 :] = mutated_close.iloc[cutoff_idx + 1 :] * 2.5
     mutated_bench = benchmark.copy()
     mutated_bench.iloc[cutoff_idx + 1 :] = mutated_bench.iloc[cutoff_idx + 1 :] * 0.4
 
+    # Inject a future adverse veto on every symbol dated strictly after cutoff_date
+    existing_events = (
+        veto_provider.events if isinstance(veto_provider, PointInTimeVetoProvider) else ()
+    )
+    future_events = tuple(
+        VetoEvent(symbol=str(sym), published_at=future_date, reason="future_invariance_probe")
+        for sym in close_df.columns
+    )
+    perturbed_provider = PointInTimeVetoProvider(
+        (*existing_events, *future_events),
+        lag_days=strategy_cfg.veto_lag_days,
+        expiry_days=strategy_cfg.veto_expiry_days,
+    )
+
     perturbed = _simulate(
         mutated_close, membership_df, mutated_bench, strategy_cfg, cost_cfg,
         initial_capital_inr=initial_capital_inr,
         max_position_pct=max_position_pct,
-        veto_symbols=veto_symbols,
+        veto_provider=perturbed_provider,
         cost_schedules=cost_schedules,
         holdout_start=holdout_start,
     )
@@ -434,13 +455,13 @@ def run_backtest_suite(
     *,
     initial_capital_inr: float | Decimal = Decimal("1000000.00"),
     max_position_pct: float | Decimal = Decimal("10.0"),
-    veto_symbols: set[str] | None = None,
+    veto_provider: VetoProvider | None = None,
     cost_schedules: tuple[CostSchedule, ...] | None = None,
     holdout_start: date | None = None,
     in_sample_only: bool = False,
     clock: ClockPort | None = None,
 ) -> BacktestReport:
-    """Run deterministic backtest with side-by-side veto vs no-veto comparison and optional HoldoutGuard."""
+    """Run deterministic backtest with point-in-time veto, side-by-side no-veto baseline, and HoldoutGuard."""
     clk = clock or SystemClock()
     init_cap = Decimal(str(initial_capital_inr))
     cap_pct = Decimal(str(max_position_pct))
@@ -459,7 +480,7 @@ def run_backtest_suite(
         work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
         initial_capital_inr=init_cap,
         max_position_pct=cap_pct,
-        veto_symbols=veto_symbols,
+        veto_provider=veto_provider,
         cost_schedules=cost_schedules,
         holdout_start=resolved_holdout_start,
     )
@@ -467,7 +488,7 @@ def run_backtest_suite(
         work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
         initial_capital_inr=init_cap,
         max_position_pct=cap_pct,
-        veto_symbols=veto_symbols,
+        veto_provider=veto_provider,
         cost_schedules=cost_schedules,
         holdout_start=resolved_holdout_start,
     )
@@ -477,7 +498,7 @@ def run_backtest_suite(
         work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
         initial_capital_inr=init_cap,
         max_position_pct=cap_pct,
-        veto_symbols=veto_symbols,
+        veto_provider=veto_provider,
         cost_schedules=cost_schedules,
         holdout_start=resolved_holdout_start,
     )
@@ -487,7 +508,7 @@ def run_backtest_suite(
         work_close, membership_df, work_bench, strategy_cfg, cost_cfg,
         initial_capital_inr=init_cap,
         max_position_pct=cap_pct,
-        veto_symbols=set(),
+        veto_provider=EMPTY_VETO_PROVIDER,
         cost_schedules=cost_schedules,
         holdout_start=resolved_holdout_start,
     )
@@ -502,6 +523,8 @@ def run_backtest_suite(
         no_veto_checksum=nv["checksum"],
         vetoed_trades=res1["vetoed_trades"],
         holdout_start=resolved_holdout_start.isoformat(),
+        veto_lag_days=strategy_cfg.veto_lag_days,
+        veto_expiry_days=strategy_cfg.veto_expiry_days,
         in_sample_only=in_sample_only,
         evaluated_at=clk.now_utc().isoformat(),
         future_invariance_passed=invariance_ok,

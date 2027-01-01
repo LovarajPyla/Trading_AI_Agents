@@ -1,0 +1,27 @@
+# Thin example US cash equities market profile (NYSE_EQ).
+# Exists to prove the MarketProfile abstraction requires ZERO changes in domain/.
+market_id: "NYSE_EQ"
+country: "US"
+currency: "USD"
+timezone: "America/New_York"
+calendar_file: "config/calendars/nyse_eq.yaml"
+session_open_local: "09:30"
+session_close_local: "16:00"
+tick_size: "0.01"
+lot_size: 1
+settlement_cycle: "T+1"
+allow_short_selling: false
+allow_derivatives: false
+price_band_rule:
+  mode: "luld"
+  default_band_pct: "10.0"
+  source: "SEC Rule 612 / Limit Up-Limit Down (LULD) plan"
+benchmark_index_id: "SP500_TR"
+constituent_source: "S&P Dow Jones Indices reconstitution releases (adapter TBD)"
+data_providers:
+  - "example_us_eod_adapter"
+broker_bindings:
+  - "paper_decimal"
+max_orders_per_second: 5
+tax_notes: "US SEC Section 31 / FINRA TAF fees apply on sells; attach dated US cost schedule before enabling live."
+regulatory_notes: "Example profile only — Pattern Day Trader / Reg T rules must be reviewed before live use."

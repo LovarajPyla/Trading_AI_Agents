@@ -1,0 +1,28 @@
+# Complete Indian cash equities market profile (NSE_EQ).
+# All country-specific conventions live here — zero India-specific hard-coding in domain/.
+market_id: "NSE_EQ"
+country: "IN"
+currency: "INR"
+timezone: "Asia/Kolkata"
+calendar_file: "config/calendars/nse_eq.yaml"
+session_open_local: "09:15"
+session_close_local: "15:30"
+tick_size: "0.05"
+lot_size: 1
+settlement_cycle: "T+1"
+allow_short_selling: false
+allow_derivatives: false
+price_band_rule:
+  mode: "daily_pct"
+  default_band_pct: "20.0"
+  source: "NSE daily security price bands (verify live band per scrip from exchange master before live trading)"
+benchmark_index_id: "NIFTY_100_TRI"
+constituent_source: "https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv (semi-annual reconstitution announcements required for PIT history)"
+data_providers:
+  - "nse_udiff_bhavcopy"
+  - "yahoo_finance_unofficial_crosscheck"
+broker_bindings:
+  - "paper_decimal"
+max_orders_per_second: 5
+tax_notes: "Delivery STT (0.1% buy & sell), stamp duty (0.015% buy), GST (18% on brokerage + exchange + SEBI fees). Verify current statutory circulars before live mode."
+regulatory_notes: "SEBI retail algo framework: respect 10 OPS threshold (capped at 5 OPS), static IP & broker API registration required before live deployment."

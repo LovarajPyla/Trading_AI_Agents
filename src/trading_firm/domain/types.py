@@ -115,6 +115,26 @@ class InstrumentType(StrEnum):
     OPTIONS = "OPTIONS"
 
 
+class BrokerOrderStatus(StrEnum):
+    """Authoritative order-status lookup result returned by BrokerPort (F5)."""
+
+    FILLED = "FILLED"
+    WORKING = "WORKING"
+    REJECTED = "REJECTED"
+    NOT_FOUND = "NOT_FOUND"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+@dataclass(frozen=True)
+class BrokerOrderLookupResult:
+    """Result of querying a broker directly by order_id (no capped fill window)."""
+
+    order_id: str
+    status: BrokerOrderStatus
+    fill: Fill | None = None
+    reason: str = ""
+
+
 class AutoTripAction(StrEnum):
     REJECT_ONLY = "REJECT_ONLY"
     HALT_BUYS = "HALT_BUYS"
@@ -379,3 +399,17 @@ class IntegrityReport:
     entry_count: int
     anchored_seq: int | None
     detail: str
+
+
+class IdempotencyTransitionError(ValueError):
+    """Raised when a conditional idempotency CAS transition fails (e.g. terminal state or race)."""
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """Explicit per-record summary returned by resilient recovery runs."""
+
+    outcomes: dict[str, str]
+    errors: dict[str, str]
+    conflicts: dict[str, str]
+

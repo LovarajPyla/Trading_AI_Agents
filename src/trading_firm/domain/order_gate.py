@@ -11,6 +11,9 @@ Enforces:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import re
 import threading
 from collections import deque
 from decimal import Decimal
@@ -42,6 +45,16 @@ from trading_firm.ports.idempotency import (
 )
 from trading_firm.ports.kill_switch import KillSwitchReader, KillSwitchTrigger
 from trading_firm.ports.reconciliation import ReconciliationPort
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def verify_evidence_integrity(evidence_content: str, expected_hash: str) -> bool:
+    """Verify SHA-256 integrity of persisted owner-override evidence content."""
+    if not _SHA256_HEX_RE.fullmatch(expected_hash):
+        return False
+    computed = hashlib.sha256(evidence_content.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(computed, expected_hash.lower())
 
 
 class OrderRejectedError(RuntimeError):
@@ -113,20 +126,153 @@ class OrderGate:
     def get_fills(self, limit: int = 100) -> list[Fill]:
         return self._broker.get_fills(limit=limit)
 
+    def get_order_status(self, order_id: str) -> object:
+        return self._broker.get_order_status(order_id)
+
+    def _record_recovery_conflict(self, key: str, order_id: str, exc: Exception) -> str:
+        rec = self._idempotency.get_record(key)
+        actual = rec["status"] if rec is not None else "MISSING"
+        self._audit.append(
+            DomainEvent(
+                event_type="order_recovery_cas_conflict",
+                actor_id="control_layer",
+                actor_role=ActorRole.CONTROL_LAYER,
+                payload={
+                    "idempotency_key": key,
+                    "order_id": order_id,
+                    "winning_status": actual,
+                    "error": str(exc),
+                },
+                severity="WARNING",
+            )
+        )
+        return actual
+
     def resolve_unresolved_orders(self) -> list[tuple[str, str]]:
-        """Resolve CLAIMED/UNKNOWN idempotency keys via broker fill lookup (never auto-retry)."""
+        """Resolve unresolved keys strictly via authoritative ``broker.get_order_status``.
+
+        Uses conditional CAS updates so stale recovery workers never overwrite terminal states
+        such as ``OWNER_OVERRIDDEN_NOT_FILLED``, ``EXECUTED``, or ``CONFIRMED_REJECTED``.
+        """
+        from trading_firm.domain.types import BrokerOrderStatus
+
         now = self._clock.now_utc()
-        known_fills = {f.order_id: f.fill_id for f in self._broker.get_fills(limit=500)}
         outcomes: list[tuple[str, str]] = []
         for key, order_id, _status in self._idempotency.list_unresolved():
-            fill_id = known_fills.get(order_id)
-            if fill_id is not None:
-                self._idempotency.mark_executed(key, fill_id, now)
-                outcomes.append((key, "EXECUTED"))
-            else:
-                self._idempotency.release(key)
-                outcomes.append((key, "RELEASED"))
+            try:
+                lookup = self._broker.get_order_status(order_id)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._idempotency.mark_unknown(key)
+                except ValueError as cas_exc:
+                    outcomes.append((key, self._record_recovery_conflict(key, order_id, cas_exc)))
+                    continue
+                self._audit.append(
+                    DomainEvent(
+                        event_type="order_recovery_lookup_error",
+                        actor_id="control_layer",
+                        actor_role=ActorRole.CONTROL_LAYER,
+                        payload={"idempotency_key": key, "order_id": order_id, "error": str(exc)},
+                        severity="CRITICAL",
+                    )
+                )
+                outcomes.append((key, "UNKNOWN_EXECUTION"))
+                continue
+            try:
+                if lookup.status == BrokerOrderStatus.FILLED and lookup.fill is not None:
+                    self._idempotency.mark_executed(key, lookup.fill.fill_id, now)
+                    self._audit.append(
+                        DomainEvent(
+                            event_type="order_recovered_filled",
+                            actor_id="control_layer",
+                            actor_role=ActorRole.CONTROL_LAYER,
+                            payload={"idempotency_key": key, "order_id": order_id, "fill_id": lookup.fill.fill_id},
+                        )
+                    )
+                    outcomes.append((key, "EXECUTED"))
+                elif lookup.status == BrokerOrderStatus.REJECTED:
+                    self._idempotency.mark_confirmed_rejected(key, lookup.reason or "broker_rejected", now)
+                    self._audit.append(
+                        DomainEvent(
+                            event_type="order_recovered_rejected",
+                            actor_id="control_layer",
+                            actor_role=ActorRole.CONTROL_LAYER,
+                            payload={"idempotency_key": key, "order_id": order_id, "reason": lookup.reason},
+                            severity="WARNING",
+                        )
+                    )
+                    outcomes.append((key, "CONFIRMED_REJECTED"))
+                else:
+                    # WORKING, UNAVAILABLE, or NOT_FOUND after submission MUST stay UNKNOWN_EXECUTION (F5).
+                    self._idempotency.mark_unknown(key)
+                    outcomes.append((key, "UNKNOWN_EXECUTION"))
+            except ValueError as cas_exc:
+                outcomes.append((key, self._record_recovery_conflict(key, order_id, cas_exc)))
         return outcomes
+
+    def owner_resolve_unknown(
+        self,
+        owner: AuthenticatedActor,
+        idempotency_key: str,
+        *,
+        confirm_not_filled: bool,
+        note: str,
+        evidence_ref: str,
+        evidence_payload: str = "",
+        evidence_hash: str = "",
+    ) -> str:
+        """Record an explicit OWNER_OVERRIDE for an UNKNOWN_EXECUTION record atomically with audit.
+
+        Never trusts caller-supplied hashes: computes SHA-256 internally over actual verifiable
+        ``evidence_payload``, rejects empty content or mismatched hashes, persists the content
+        and hash alongside ``broker_verified=False``, and writes state + signed audit together
+        in ONE transaction (or durable transactional outbox for separate audit backends).
+        """
+        now = self._clock.now_utc()
+        ident = self._tokens.verify(owner, PermissionAction.APPROVE_ORDERS, now)
+        ref = evidence_ref.strip()
+        reason = note.strip()
+        content = evidence_payload
+        if not confirm_not_filled or not reason or not ref or not content.strip():
+            raise ValueError(
+                "confirm_not_filled=True, non-empty note, non-empty evidence_ref, and non-empty evidence_payload are required"
+            )
+        computed_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        supplied = evidence_hash.strip()
+        if supplied and not verify_evidence_integrity(content, supplied):
+            raise ValueError(
+                "Supplied evidence_hash is invalid or does not match SHA-256(evidence_payload)"
+            )
+        audit_event = DomainEvent(
+            event_type="owner_overrode_unknown_order",
+            actor_id=ident.actor_id,
+            actor_role=ident.role,
+            payload={
+                "idempotency_key": idempotency_key,
+                "decision": "OWNER_OVERRIDDEN_NOT_FILLED",
+                "resolution_kind": "OWNER_OVERRIDE",
+                "broker_verified": False,
+                "evidence_ref": ref,
+                "evidence_hash": computed_hash,
+                "evidence_hash_alg": "sha256",
+                "evidence_content": content,
+                "reason": reason,
+                "resolved_at": now.isoformat(),
+            },
+            severity="WARNING",
+        )
+        self._idempotency.mark_owner_override_with_audit(
+            idempotency_key,
+            evidence_ref=ref,
+            evidence_hash=computed_hash,
+            evidence_content=content,
+            resolved_by=ident.actor_id,
+            reason=reason,
+            at=now,
+            audit_log=self._audit,
+            audit_event=audit_event,
+        )
+        return computed_hash
 
     def reconcile(self) -> tuple[bool, tuple[str, ...]]:
         snap = self._broker.get_snapshot()
@@ -260,10 +406,11 @@ class OrderGate:
                 res = self.validate(approved, latest_prices=latest_prices)
                 raise OrderRejectedError(res)
 
+        self._idempotency.mark_in_flight(order.idempotency_key, self._clock.now_utc())
         try:
             fill = self._broker.place_order(order)
         except Exception as exc:  # noqa: BLE001
-            # Mark UNKNOWN instead of releasing: ambiguous broker outcomes are NEVER auto-retried.
+            # Mark UNKNOWN_EXECUTION instead of releasing: ambiguous outcomes are NEVER auto-retried.
             self._idempotency.mark_unknown(order.idempotency_key)
             self._ks_trigger.record_execution_error(str(exc))
             raise
@@ -327,7 +474,13 @@ class OrderGate:
                 reason="Owner-confirmed emergency Close All Positions",
             )
             if self._idempotency.try_claim(sell.idempotency_key, sell.order_id, now):
-                fill = self._broker.place_order(sell)
+                self._idempotency.mark_in_flight(sell.idempotency_key, now)
+                try:
+                    fill = self._broker.place_order(sell)
+                except Exception as exc:  # noqa: BLE001
+                    self._idempotency.mark_unknown(sell.idempotency_key)
+                    self._ks_trigger.record_execution_error(str(exc))
+                    raise
                 self._idempotency.mark_executed(sell.idempotency_key, fill.fill_id, now)
                 fills.append(fill)
 

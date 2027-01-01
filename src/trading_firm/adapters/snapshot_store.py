@@ -57,6 +57,7 @@ class ImmutableSnapshotStore:
                 {
                     "trade_date": b.trade_date.isoformat(),
                     "symbol": b.symbol,
+                    "isin": b.isin,
                     "open": str(b.open),
                     "high": str(b.high),
                     "low": str(b.low),
@@ -96,6 +97,7 @@ class ImmutableSnapshotStore:
                 low=Decimal(str(b["low"])),
                 close=Decimal(str(b["close"])),
                 volume=int(b["volume"]),
+                isin=str(b.get("isin") or ""),
             )
             for b in data["bars"]
         ]

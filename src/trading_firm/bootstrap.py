@@ -63,6 +63,10 @@ def enforce_mode_safety(cfg: FirmConfig) -> None:
         raise LiveModeGuardError(
             "Live mode blocked: TRADING_FIRM_OWNER_PUBLIC_KEY (Ed25519 public key) must be set"
         )
+    if not cfg.strategy.require_provider_receipt:
+        raise LiveModeGuardError(
+            "Live mode blocked: strategy.require_provider_receipt must be true in live mode (F4)"
+        )
 
 
 @dataclass(frozen=True)

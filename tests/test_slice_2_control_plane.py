@@ -212,15 +212,27 @@ def test_unresolved_unknown_orders_resolved_by_broker_lookup(
     fill = firm.order_gate.execute(approved)
     assert fill.order_id == order.order_id
 
-    # Create a second UNKNOWN key that actually DID NOT execute at broker
+    # Create a second UNKNOWN_EXECUTION key: must NEVER be auto-released without owner auth (F5)
     store.try_claim("ghost_k2", "ord_ghost_2", now)
     store.mark_unknown("ghost_k2")
     unresolved = store.list_unresolved()
-    assert any(k == "ghost_k2" and st == "UNKNOWN" for k, _, st in unresolved)
+    assert any(k == "ghost_k2" and st == "UNKNOWN_EXECUTION" for k, _, st in unresolved)
 
     outcomes = dict(firm.order_gate.resolve_unresolved_orders())
-    assert outcomes["ghost_k2"] == "RELEASED"
-    assert store.exists("ghost_k2") is False
+    assert outcomes["ghost_k2"] == "UNKNOWN_EXECUTION"
+    assert store.exists("ghost_k2") is True
+
+    # Explicit owner-authorized override records evidence while retaining audit trail & block
+    firm.order_gate.owner_resolve_unknown(
+        firm.control_plane.owner_handle.actor,
+        "ghost_k2",
+        confirm_not_filled=True,
+        note="Verified absent in broker portal",
+        evidence_ref="portal:ticket-101",
+        evidence_payload='{"ticket":"101","status":"no_order_found"}',
+    )
+    assert store.exists("ghost_k2") is True
+    assert store.list_unresolved() == []
 
     # And ensure live mode refuses startup without TRADING_FIRM_OWNER_PUBLIC_KEY
     monkeypatch.setenv("TRADING_FIRM_LIVE_CONFIRM", "I_ACCEPT_REAL_RISK")
@@ -261,8 +273,8 @@ def test_order_gate_marks_unknown_on_broker_error(firm: TradingFirm) -> None:
     )
     with pytest.raises(RuntimeError, match="broker timeout"):
         firm.order_gate.execute(approved)
-    # Key stays UNKNOWN (NEVER silently released / auto-retried!)
+    # Key stays UNKNOWN_EXECUTION (NEVER silently released / auto-retried!)
     unresolved = dict((k, st) for k, _, st in firm.control_plane.idempotency.list_unresolved())
-    assert unresolved["err_k1"] == "UNKNOWN"
+    assert unresolved["err_k1"] == "UNKNOWN_EXECUTION"
     with pytest.raises(OrderRejectedError):
         firm.order_gate.execute(approved)

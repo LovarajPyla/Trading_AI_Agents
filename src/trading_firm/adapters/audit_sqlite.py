@@ -104,58 +104,64 @@ class SqliteAuditLog:
     def _anchor_sig(self, seq: int, entry_hash: str, anchored_at: str) -> str:
         return _hmac_hash(self._key, f"ANCHOR|{seq}|{entry_hash}|{anchored_at}")
 
-    def append(self, event: DomainEvent) -> AuditEntry:
+    def append_on_connection(
+        self, conn: sqlite3.Connection, event: DomainEvent
+    ) -> tuple[AuditEntry, ChainAnchor | None]:
+        """Insert an HMAC-signed audit row inside the caller's open SQLite transaction.
+
+        Does NOT commit and does NOT publish the external anchor; callers MUST publish
+        the returned anchor strictly after ``COMMIT`` succeeds via ``publish_anchor()``.
+        """
         ts = self._clock.now_utc().isoformat()
         payload_json = _canonical_json(event.payload)
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT entry_hash FROM signed_audit_events ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = str(row["entry_hash"]) if row else "GENESIS"
-            entry_hash = _hmac_hash(
-                self._key,
-                self._entry_material(
-                    prev_hash=prev_hash,
-                    schema_version=event.schema_version,
-                    timestamp=ts,
-                    actor_id=event.actor_id,
-                    actor_role=event.actor_role.value,
-                    event_type=event.event_type,
-                    payload_json=payload_json,
-                ),
-            )
-            cur = conn.execute(
-                """
-                INSERT INTO signed_audit_events (
-                    schema_version, timestamp, actor_id, actor_role, event_type,
-                    run_id, severity, payload_json, prev_hash, entry_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event.schema_version,
-                    ts,
-                    event.actor_id,
-                    event.actor_role.value,
-                    event.event_type,
-                    event.run_id,
-                    event.severity,
-                    payload_json,
-                    prev_hash,
-                    entry_hash,
-                ),
-            )
-            seq = int(cur.lastrowid or 0)
-
-        if self._anchor is not None:
-            anchor = ChainAnchor(
+        row = conn.execute(
+            "SELECT entry_hash FROM signed_audit_events ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = str(row[0]) if row else "GENESIS"
+        entry_hash = _hmac_hash(
+            self._key,
+            self._entry_material(
+                prev_hash=prev_hash,
+                schema_version=event.schema_version,
+                timestamp=ts,
+                actor_id=event.actor_id,
+                actor_role=event.actor_role.value,
+                event_type=event.event_type,
+                payload_json=payload_json,
+            ),
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO signed_audit_events (
+                schema_version, timestamp, actor_id, actor_role, event_type,
+                run_id, severity, payload_json, prev_hash, entry_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.schema_version,
+                ts,
+                event.actor_id,
+                event.actor_role.value,
+                event.event_type,
+                event.run_id,
+                event.severity,
+                payload_json,
+                prev_hash,
+                entry_hash,
+            ),
+        )
+        seq = int(cur.lastrowid or 0)
+        anchor = (
+            ChainAnchor(
                 seq=seq,
                 entry_hash=entry_hash,
                 anchor_signature=self._anchor_sig(seq, entry_hash, ts),
                 anchored_at=ts,
             )
-            self._anchor.publish(anchor)
-
-        return AuditEntry(
+            if self._anchor is not None
+            else None
+        )
+        entry = AuditEntry(
             seq=seq,
             schema_version=event.schema_version,
             timestamp=ts,
@@ -168,6 +174,43 @@ class SqliteAuditLog:
             prev_hash=prev_hash,
             entry_hash=entry_hash,
         )
+        return entry, anchor
+
+    def publish_anchor(self, anchor: ChainAnchor | None) -> None:
+        """Publish a previously computed anchor head after its SQLite transaction commits."""
+        if self._anchor is not None and anchor is not None:
+            self._anchor.publish(anchor)
+
+    def ensure_anchor_synced(self) -> ChainAnchor | None:
+        """Repair external anchor lag if a prior crash occurred between COMMIT and publish_anchor()."""
+        if self._anchor is None:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT seq, entry_hash, timestamp FROM signed_audit_events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        latest_db_seq = int(row["seq"])
+        latest_anchor = self._anchor.latest()
+        if latest_anchor is not None and latest_anchor.seq >= latest_db_seq:
+            return latest_anchor
+        entry_hash = str(row["entry_hash"])
+        ts = str(row["timestamp"])
+        anchor = ChainAnchor(
+            seq=latest_db_seq,
+            entry_hash=entry_hash,
+            anchor_signature=self._anchor_sig(latest_db_seq, entry_hash, ts),
+            anchored_at=ts,
+        )
+        self._anchor.publish(anchor)
+        return anchor
+
+    def append(self, event: DomainEvent) -> AuditEntry:
+        with self._lock, self._connect() as conn:
+            entry, anchor = self.append_on_connection(conn, event)
+        self.publish_anchor(anchor)
+        return entry
 
     def list_events(self, *, limit: int = 100) -> list[AuditEntry]:
         with self._connect() as conn:

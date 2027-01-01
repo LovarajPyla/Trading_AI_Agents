@@ -368,12 +368,143 @@ def import_bhavcopy(
     snap_hash, snap_path = ImmutableSnapshotStore(firm.config.root_dir / snapshot_dir).save_snapshot(
         bars, prov, quality
     )
-    firm.data_store.load_ohlcv_bars(bars, prov)
-    console.print(
-        f"[green bold]Imported {len(bars)} real NSE bars[/green bold] ({prov.source_name}, official={prov.is_official})\n"
-        f"Snapshot: {snap_hash[:16]} → {snap_path}\n"
-        + (f"Warnings: {'; '.join(quality.warnings)}" if quality.warnings else "Quality warnings: none")
+    firm.data_store.load_ohlcv_bars(bars, prov, calendar=firm.calendar)
+    cas_note = (
+        "\nClose methodology notes:\n  - " + "\n  - ".join(prov.close_methodology_notes)
+        if prov.close_methodology_notes
+        else ""
     )
+    mem_meta = firm.data_store.get_membership_meta()
+    ca_meta = firm.data_store.get_corporate_actions_meta()
+    console.print(
+        f"[green bold]Imported {len(bars)} real NSE raw bars[/green bold] ({prov.source_name}, official={prov.is_official})\n"
+        f"Snapshot: {snap_hash[:16]} → {snap_path}\n"
+        f"Membership loaded: {'YES (' + str(mem_meta['file_hash'])[:12] + ')' if mem_meta else '[yellow]NO — run `trading-firm data import-membership` before backtesting[/yellow]'}\n"
+        f"Corporate actions loaded: {'YES (' + str(ca_meta['file_hash'])[:12] + ')' if ca_meta else '[yellow]NO — run `trading-firm data import-actions` before backtesting[/yellow]'}\n"
+        + (f"Warnings: {'; '.join(quality.warnings)}" if quality.warnings else "Quality warnings: none")
+        + cas_note
+    )
+
+
+@data_app.command("import-membership")
+def import_membership(
+    csv_file: Annotated[
+        Path,
+        typer.Option("--csv", help="Reviewed PIT membership CSV with source_pdf_hash per row"),
+    ],
+    require_pdf_hash: bool = typer.Option(True, help="Fail if any interval omits source_pdf_hash"),
+    root: RootOpt = None,
+) -> None:
+    """Import reviewed, content-hashed point-in-time NIFTY 100 membership intervals."""
+    from trading_firm.adapters.nifty_constituents import load_verified_membership_csv
+    from trading_firm.domain.membership import validate_membership_coverage
+
+    firm = _load_firm(root)
+    intervals, file_hash = load_verified_membership_csv(csv_file, require_pdf_hash=require_pdf_hash)
+    cov_start = min(iv.start_date for iv in intervals)
+    cov_end = max(iv.end_date for iv in intervals)
+    validate_membership_coverage(intervals, cov_start, cov_end, require_pdf_hash=require_pdf_hash)
+    firm.data_store.save_verified_membership(
+        intervals,
+        file_hash=file_hash,
+        source_name=f"csv:{csv_file.name}",
+        updated_at=firm.control_plane.clock.now_utc(),
+    )
+    console.print(
+        f"[green bold]Imported {len(intervals)} verified PIT membership interval(s)[/green bold]\n"
+        f"Coverage: {cov_start.isoformat()} → {cov_end.isoformat()} | Hash: {file_hash[:16]}"
+    )
+
+
+@data_app.command("import-actions")
+def import_actions(
+    csv_file: Annotated[
+        Path,
+        typer.Option("--csv", help="Curated corporate-actions CSV"),
+    ],
+    manifest_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--manifest",
+            help="Evidence coverage manifest JSON (source, retrieved_at, symbols, start_date, end_date, source_hash)",
+        ),
+    ] = None,
+    root: RootOpt = None,
+) -> None:
+    """Import corporate actions with manifest coverage proof, rebuild exact adjusted_prices, and gate jumps."""
+    from trading_firm.adapters.nse_corporate_actions import (
+        build_coverage_from_manifest,
+        load_corporate_actions_csv,
+        load_coverage_manifest,
+    )
+    from trading_firm.domain.corporate_actions import (
+        CorporateActionDataError,
+        adjust_prices_strict,
+        compute_actions_inputs_hash,
+        compute_raw_inputs_hash,
+        detect_unexplained_jumps,
+    )
+
+    if manifest_file is None:
+        console.print(
+            "[red bold]Refusing import-actions without --manifest:[/red bold] "
+            "self-declared --start/--end coverage is forbidden (F2). Provide a JSON manifest "
+            "with source, retrieved_at, symbols, start_date, end_date, and source_hash."
+        )
+        raise typer.Exit(code=1)
+
+    firm = _load_firm(root)
+    try:
+        manifest = load_coverage_manifest(manifest_file)
+        actions, file_hash = load_corporate_actions_csv(csv_file, clock=firm.control_plane.clock)
+        coverages = build_coverage_from_manifest(manifest, actions, csv_hash=file_hash)
+        raw_bars = firm.data_store.get_raw_ohlcv_bars()
+        raw_hash = compute_raw_inputs_hash(raw_bars)
+        act_hash = compute_actions_inputs_hash(actions)
+        adj_res = adjust_prices_strict(
+            raw_bars,
+            actions,
+            factor_tolerance_pct=firm.config.strategy.ca_factor_tolerance_pct,
+            include_dividends=False,
+            calendar=firm.calendar,
+        )
+    except (ValueError, CorporateActionDataError) as exc:
+        console.print(f"[red bold]Corporate-action import FAILED:[/red bold] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    now = firm.control_plane.clock.now_utc()
+    firm.data_store.save_corporate_actions(
+        actions,
+        coverages,
+        file_hash=file_hash,
+        source_name=manifest.source,
+        adjustment_method=adj_res.adjustment_method,
+        updated_at=now,
+    )
+    firm.data_store.save_adjusted_bars(
+        adj_res.adjusted_bars,
+        raw_input_hash=raw_hash,
+        actions_input_hash=act_hash,
+        adjustment_method=adj_res.adjustment_method,
+        updated_at=now,
+    )
+    jumps, lookup_syms = detect_unexplained_jumps(
+        adj_res.adjusted_bars, record_date_only_symbols=adj_res.record_date_only_symbols
+    )
+    console.print(
+        f"[green bold]Imported {len(actions)} action(s), covered {len(coverages)} symbol(s)[/green bold]\n"
+        f"Evidence kind: [yellow]OPERATOR_ASSERTION[/yellow] (operator manifest — NOT proof of exchange completeness)\n"
+        f"Method: {adj_res.adjustment_method} | Hash: {file_hash[:16]}\n"
+        f"Raw input hash: {raw_hash[:16]} | Actions hash: {act_hash[:16]}\n"
+        f"Excluded symbols: {adj_res.excluded_symbols or 'none'}\n"
+        f"Unexplained jumps flagged: {len(jumps)} | Per-symbol lookup needed: {list(lookup_syms) or 'none'}"
+    )
+    if jumps:
+        console.print(
+            "[red bold]Unresolved unexplained jumps detected[/red bold] — "
+            "backtesting will refuse until actions are fixed or signed waivers are recorded."
+        )
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

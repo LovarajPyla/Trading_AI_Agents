@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class IdempotencyStorePort(Protocol):
@@ -11,9 +11,43 @@ class IdempotencyStorePort(Protocol):
 
     def try_claim(self, key: str, order_id: str, claimed_at: datetime) -> bool: ...
 
+    def mark_in_flight(self, key: str, at: datetime) -> None: ...
+
     def mark_executed(self, key: str, fill_id: str, executed_at: datetime) -> None: ...
 
     def mark_unknown(self, key: str) -> None: ...
+
+    def mark_confirmed_rejected(self, key: str, reason: str, at: datetime) -> None: ...
+
+    def mark_confirmed_not_submitted(self, key: str, reason: str, at: datetime) -> None: ...
+
+    def mark_owner_override_not_filled(
+        self,
+        key: str,
+        *,
+        evidence_ref: str,
+        evidence_hash: str,
+        resolved_by: str,
+        reason: str,
+        at: datetime,
+        evidence_content: str = "",
+    ) -> None: ...
+
+    def mark_owner_override_with_audit(
+        self,
+        key: str,
+        *,
+        evidence_ref: str,
+        evidence_hash: str,
+        evidence_content: str,
+        resolved_by: str,
+        reason: str,
+        at: datetime,
+        audit_log: Any,
+        audit_event: Any,
+    ) -> None: ...
+
+    def get_record(self, key: str) -> dict[str, str] | None: ...
 
     def release(self, key: str) -> None: ...
 

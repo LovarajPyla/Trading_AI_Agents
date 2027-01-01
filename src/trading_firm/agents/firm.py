@@ -14,7 +14,6 @@ from trading_firm.adapters.market_profile_yaml import load_market_profile
 from trading_firm.agents.ceo import CEOAgent
 from trading_firm.agents.control_view import (
     parse_signed_approval,
-    to_decimal_prices,
     to_domain_order,
     to_schema_check_result,
     to_schema_fill,
@@ -36,6 +35,17 @@ from trading_firm.domain.calendar import (
     MarketCalendar,
     check_eod_freshness,
 )
+from trading_firm.domain.corporate_actions import (
+    DIVIDENDS_EXCLUDED_METHOD,
+    TOTAL_RETURN_METHOD,
+    CorporateActionCoverageError,
+    CorporateActionDataError,
+    assert_action_coverage,
+    compute_actions_inputs_hash,
+    compute_raw_inputs_hash,
+    detect_unexplained_jumps,
+    jump_waiver_signing_bytes,
+)
 from trading_firm.domain.holdout import (
     HoldoutAlreadyUsedError,
     HoldoutGuard,
@@ -49,9 +59,17 @@ from trading_firm.domain.kill_switch import KillSwitchTrippedError
 from trading_firm.domain.market_data import (
     HONEST_BACKTEST_LIMITATIONS,
     SyntheticDataRefusedError,
+    UnofficialPrimarySourceError,
+    enforce_non_unofficial_primary,
     ensure_non_synthetic,
 )
 from trading_firm.domain.market_profile import MarketProfile
+from trading_firm.domain.membership import (
+    MembershipCoverageError,
+    SurvivorshipLimitExceededError,
+    assert_survivorship_within_limit,
+    validate_membership_coverage,
+)
 from trading_firm.domain.order_gate import OrderRejectedError
 from trading_firm.domain.types import (
     ActorRole,
@@ -221,11 +239,11 @@ class TradingFirm:
         return to_schema_kill_state(st)
 
     def owner_close_all_positions(self, confirmation: str) -> list[FillReport]:
-        _, latest_prices = self.data_store.get_latest_prices()
+        _, latest_prices = self.data_store.get_latest_prices_decimal()
         fills = self.order_gate.close_all_positions(
             self._owner_handle.actor,
             confirmation,
-            latest_prices=to_decimal_prices(latest_prices),
+            latest_prices=latest_prices,
         )
         return [to_schema_fill(f) for f in fills]
 
@@ -327,8 +345,7 @@ class TradingFirm:
         self.control_plane.reconciliation.set_expected_positions(expected)
         self.order_gate.reconcile()
 
-        _, latest_prices = self.data_store.get_latest_prices()
-        dec_prices = to_decimal_prices(latest_prices)
+        _, dec_prices = self.data_store.get_latest_prices_decimal()
         gate_check = self.order_gate.validate(approved, latest_prices=dec_prices)
         if not gate_check.allowed:
             return self.approvals.mark_execution_outcome(
@@ -337,6 +354,7 @@ class TradingFirm:
                 gate_result=to_schema_check_result(gate_check),
                 note="; ".join(gate_check.reasons),
             )
+        self.approvals.mark_execution_outcome(approval_id, status="IN_FLIGHT", gate_result=to_schema_check_result(gate_check))
         try:
             fill = self.order_gate.execute(approved, latest_prices=dec_prices)
         except OrderRejectedError as exc:
@@ -346,6 +364,14 @@ class TradingFirm:
                 gate_result=to_schema_check_result(exc.result),
                 note="; ".join(exc.result.reasons),
             )
+        except Exception as exc:
+            self.approvals.mark_execution_outcome(
+                approval_id,
+                status="UNKNOWN_EXECUTION",
+                gate_result=to_schema_check_result(gate_check),
+                note=f"Uncertain execution outcome (requires broker lookup, never auto-retry): {exc}",
+            )
+            raise
         schema_fill = to_schema_fill(fill)
         return self.approvals.mark_execution_outcome(
             approval_id,
@@ -354,6 +380,200 @@ class TradingFirm:
             fill=schema_fill,
             note=note or f"Filled {schema_fill.quantity} @ INR {schema_fill.fill_price:,.2f}",
         )
+
+    def recover_pending_approvals_detailed(self) -> Any:
+        """Resiliently reconcile APPROVED / IN_FLIGHT / UNKNOWN_EXECUTION approvals (F5/6d/6e).
+
+        - Flushes any pending durable ``audit_outbox`` entries and syncs the external anchor.
+        - Re-reads latest durable idempotency and approval states before each transition.
+        - Isolates CAS conflicts and per-record errors so unrelated approvals still recover.
+        - Never overwrites terminal states or auto-retries ambiguous orders.
+        """
+        from trading_firm.domain.types import BrokerOrderStatus, RecoveryReport
+
+        errors: dict[str, str] = {}
+        conflicts: dict[str, str] = {}
+
+        if hasattr(self.control_plane.idempotency, "flush_audit_outbox"):
+            try:
+                self.control_plane.idempotency.flush_audit_outbox(self.audit_log)
+            except Exception as exc:  # noqa: BLE001
+                errors["audit_outbox"] = str(exc)
+        if hasattr(self.audit_log, "ensure_anchor_synced"):
+            try:
+                self.audit_log.ensure_anchor_synced()
+            except Exception as exc:  # noqa: BLE001
+                errors["audit_anchor"] = str(exc)
+
+        outcomes = dict(self.order_gate.resolve_unresolved_orders())
+        linked_approval_ids: set[str] = set()
+        terminal_approvals = frozenset({"EXECUTED", "BLOCKED", "REJECTED", "EXPIRED"})
+
+        for key, order_id, approval_id, _stale_status in self.control_plane.idempotency.list_approval_links():
+            if not approval_id:
+                continue
+            linked_approval_ids.add(approval_id)
+            try:
+                # Re-read latest durable state from both stores before deciding.
+                latest_rec = self.control_plane.idempotency.get_record(key)
+                if latest_rec is None:
+                    continue
+                status = latest_rec["status"]
+                item = self.approvals.get(approval_id)
+                if item is None or item.status in terminal_approvals:
+                    continue
+                if status == "EXECUTED":
+                    lookup = self.control_plane.order_gate.get_order_status(order_id)
+                    fill_obj = getattr(lookup, "fill", None)
+                    schema_fill = to_schema_fill(fill_obj) if fill_obj is not None else None
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="EXECUTED",
+                        fill=schema_fill,
+                        note=f"Recovered confirmed fill for {order_id}",
+                    )
+                    outcomes[key] = "EXECUTED"
+                elif status == "CONFIRMED_REJECTED":
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="BLOCKED",
+                        note=f"Recovered confirmed broker rejection for {order_id}",
+                    )
+                    outcomes[key] = "CONFIRMED_REJECTED"
+                elif status == "OWNER_OVERRIDDEN_NOT_FILLED":
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="BLOCKED",
+                        note=(
+                            f"Owner override (NOT broker-verified) for {order_id}; "
+                            "original idempotency key remains blocked, fresh approval required"
+                        ),
+                    )
+                    outcomes[key] = "OWNER_OVERRIDDEN_NOT_FILLED"
+                elif status == "CONFIRMED_NOT_SUBMITTED":
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="BLOCKED",
+                        note=(
+                            f"Recovered confirmed pre-submission abort for {order_id}; "
+                            "re-approval required (never auto-retried)"
+                        ),
+                    )
+                    outcomes[key] = "CONFIRMED_NOT_SUBMITTED"
+                elif status in ("UNKNOWN_EXECUTION", "IN_FLIGHT", "CLAIMED"):
+                    try:
+                        lookup = self.control_plane.order_gate.get_order_status(order_id)
+                    except Exception:  # noqa: BLE001
+                        lookup = None
+                    if (
+                        lookup is not None
+                        and getattr(lookup, "status", None) == BrokerOrderStatus.FILLED
+                        and getattr(lookup, "fill", None) is not None
+                    ):
+                        self.approvals.mark_execution_outcome(
+                            approval_id,
+                            status="EXECUTED",
+                            fill=to_schema_fill(lookup.fill),  # type: ignore[attr-defined]
+                            note=f"Recovered confirmed fill for {order_id}",
+                        )
+                        outcomes[key] = "EXECUTED"
+                    elif lookup is not None and getattr(lookup, "status", None) == BrokerOrderStatus.REJECTED:
+                        self.approvals.mark_execution_outcome(
+                            approval_id,
+                            status="BLOCKED",
+                            note=f"Recovered confirmed broker rejection for {order_id}",
+                        )
+                        outcomes[key] = "CONFIRMED_REJECTED"
+                    else:
+                        self.approvals.mark_execution_outcome(
+                            approval_id,
+                            status="UNKNOWN_EXECUTION",
+                            note=f"Uncertain execution for {order_id}; awaiting authoritative broker evidence",
+                        )
+                        outcomes[key] = "UNKNOWN_EXECUTION"
+            except ValueError as exc:
+                conflicts[key] = str(exc)
+                errors[key] = str(exc)
+                reread = self.approvals.get(approval_id)
+                outcomes[key] = f"CAS_CONFLICT:{reread.status if reread is not None else 'MISSING'}"
+            except Exception as exc:  # noqa: BLE001
+                errors[key] = str(exc)
+                outcomes[key] = f"ERROR:{type(exc).__name__}"
+
+        # Pre-claim recovery: approvals left APPROVED/IN_FLIGHT/UNKNOWN_EXECUTION with NO idempotency row.
+        for stale_item in self.approvals.list_non_terminal():
+            if stale_item.approval_id in linked_approval_ids:
+                continue
+            if stale_item.kind != "order" or stale_item.order is None:
+                continue
+            oid = stale_item.order.order_id
+            ikey = stale_item.order.idempotency_key
+            try:
+                item = self.approvals.get(stale_item.approval_id)
+                if item is None or item.status in terminal_approvals:
+                    continue
+                if self.control_plane.idempotency.get_record(ikey) is not None:
+                    continue
+                try:
+                    lookup = self.control_plane.order_gate.get_order_status(oid)
+                except Exception as exc:  # noqa: BLE001
+                    errors[ikey] = str(exc)
+                    self.approvals.mark_execution_outcome(
+                        item.approval_id,
+                        status="UNKNOWN_EXECUTION",
+                        note=f"Lookup error during pre-claim recovery for {oid}; awaiting broker evidence",
+                    )
+                    outcomes[ikey] = "UNKNOWN_EXECUTION"
+                    continue
+                st = getattr(lookup, "status", None)
+                fill_obj = getattr(lookup, "fill", None)
+                if st == BrokerOrderStatus.FILLED and fill_obj is not None:
+                    self.approvals.mark_execution_outcome(
+                        item.approval_id,
+                        status="EXECUTED",
+                        fill=to_schema_fill(fill_obj),
+                        note=f"Recovered confirmed fill for unlinked approval {oid}",
+                    )
+                    outcomes[ikey] = "EXECUTED"
+                elif st == BrokerOrderStatus.REJECTED:
+                    self.approvals.mark_execution_outcome(
+                        item.approval_id,
+                        status="BLOCKED",
+                        note=f"Recovered confirmed broker rejection for unlinked approval {oid}",
+                    )
+                    outcomes[ikey] = "CONFIRMED_REJECTED"
+                elif st == BrokerOrderStatus.NOT_FOUND and item.status == "APPROVED":
+                    # No idempotency claim row ever existed AND never transitioned IN_FLIGHT.
+                    self.approvals.mark_execution_outcome(
+                        item.approval_id,
+                        status="BLOCKED",
+                        note=(
+                            f"Recovered pre-claim crash for {oid}: no idempotency claim exists and broker reports "
+                            "NOT_FOUND; re-approval required (never auto-retried)"
+                        ),
+                    )
+                    outcomes[ikey] = "PRE_CLAIM_ABORTED"
+                else:
+                    self.approvals.mark_execution_outcome(
+                        item.approval_id,
+                        status="UNKNOWN_EXECUTION",
+                        note=f"Uncertain unlinked approval {oid} (status={item.status}); awaiting broker evidence",
+                    )
+                    outcomes[ikey] = "UNKNOWN_EXECUTION"
+            except ValueError as exc:
+                conflicts[ikey] = str(exc)
+                errors[ikey] = str(exc)
+                reread = self.approvals.get(stale_item.approval_id)
+                outcomes[ikey] = f"CAS_CONFLICT:{reread.status if reread is not None else 'MISSING'}"
+            except Exception as exc:  # noqa: BLE001
+                errors[ikey] = str(exc)
+                outcomes[ikey] = f"ERROR:{type(exc).__name__}"
+
+        return RecoveryReport(outcomes=outcomes, errors=errors, conflicts=conflicts)
+
+    def recover_pending_approvals(self) -> dict[str, str]:
+        """Synchronize APPROVED / IN_FLIGHT / UNKNOWN_EXECUTION approvals; return per-key outcomes."""
+        return dict(self.recover_pending_approvals_detailed().outcomes)
 
     # ---- Full Firm Operations ----
 
@@ -392,29 +612,174 @@ class TradingFirm:
         )
 
     def _in_sample_snapshot_hash(self, guard: HoldoutGuard) -> str:
-        is_close = self.data_store.get_close_matrix(holdout_guard=guard)
-        is_bench = self.data_store.get_benchmark(holdout_guard=guard)
+        is_raw = self.data_store.get_raw_ohlcv_bars(holdout_guard=guard)
+        is_bench = self.data_store.get_benchmark_decimal(holdout_guard=guard)
         mem = self.data_store.get_membership_df()
+        dates = sorted({b.trade_date.isoformat() for b in is_raw})
+        cols = sorted({b.symbol for b in is_raw})
+        tail_date = dates[-1] if dates else ""
+        tail_px = (
+            {b.symbol: str(b.close) for b in is_raw if b.trade_date.isoformat() == tail_date}
+            if tail_date
+            else {}
+        )
+        bench_keys = list(is_bench.keys())
         return compute_checksum(
             {
                 "holdout_cutoff": guard.in_sample_cutoff_iso(),
-                "close_dates": [str(d) for d in is_close.index.tolist()],
-                "close_cols": [str(c) for c in is_close.columns.tolist()],
-                "close_tail": is_close.iloc[-1].to_dict() if not is_close.empty else {},
-                "bench_len": int(len(is_bench)),
-                "bench_tail": float(is_bench.iloc[-1]) if not is_bench.empty else 0.0,
+                "close_dates": dates,
+                "close_cols": cols,
+                "close_tail": tail_px,
+                "bench_len": len(is_bench),
+                "bench_tail": str(is_bench[bench_keys[-1]]) if bench_keys else "0",
                 "membership_rows": int(len(mem)),
             }
         )
 
     def _attach_report_provenance(self, report: BacktestReport) -> None:
         prov = self.data_store.get_provenance()
+        ca_meta = self.data_store.get_corporate_actions_meta()
+        mem_meta = self.data_store.get_membership_meta()
+        surv = self.data_store.survivorship_report()
         report.data_source_name = prov.source_name if prov is not None else "MISSING"
         report.data_is_official = prov.is_official if prov is not None else False
         report.data_is_synthetic = prov.is_synthetic if prov is not None else False
-        report.data_adjustment_method = prov.adjustment_method if prov is not None else "unknown"
-        report.survivorship_warning = self.data_store.survivorship_warning()
+        report.data_adjustment_method = (
+            str(ca_meta["adjustment_method"])
+            if ca_meta is not None
+            else (prov.adjustment_method if prov is not None else "unknown")
+        )
+        report.corporate_actions_hash = str(ca_meta["file_hash"]) if ca_meta is not None else ""
+        report.membership_hash = str(mem_meta["file_hash"]) if mem_meta is not None else ""
+        report.survivorship_missing_pct = str(surv.missing_pct) if surv is not None else "100.00"
+        report.survivorship_warning = (
+            surv.warning
+            if surv is not None
+            else "SURVIVORSHIP-BIAS WARNING: no point-in-time index membership intervals loaded."
+        )
+        report.close_methodology_notes = list(prov.close_methodology_notes) if prov is not None else []
         report.limitations = list(HONEST_BACKTEST_LIMITATIONS)
+
+    def _enforce_slice6_data_gates(self, *, context: str) -> None:
+        prov = self.data_store.get_provenance()
+        ensure_non_synthetic(prov, context=context)
+        if prov is not None:
+            enforce_non_unofficial_primary(prov, context=context)
+        bounds = self.data_store.get_raw_date_bounds()
+        if bounds is None:
+            raise RuntimeError(
+                "No market data loaded. Import real EOD data first via "
+                "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
+            )
+        start_d, end_d = bounds
+        verified = self.data_store.get_verified_membership()
+        validate_membership_coverage(verified, start_d, end_d, require_pdf_hash=True)
+        surv = self.data_store.survivorship_report()
+        if surv is None:
+            raise MembershipCoverageError("Point-in-time membership report unavailable.")
+        assert_survivorship_within_limit(
+            surv, max_missing_pct=self.config.strategy.max_survivorship_missing_pct
+        )
+        # F5: require corporate-action coverage strictly for PIT index members over [start_d, end_d].
+        member_syms = self.data_store.get_members_in_range(start_d, end_d)
+        require_receipt = (
+            self.config.strategy.require_provider_receipt or self.config.firm.mode == "live"
+        )
+        assert_action_coverage(
+            member_syms,
+            start_d,
+            end_d,
+            self.data_store.get_action_coverage(),
+            require_provider_receipt=require_receipt,
+        )
+
+        # F3: adjusted_prices must be non-empty, match raw last date, and match both input hashes.
+        adj_bars = self.data_store.get_adjusted_bars()
+        if not adj_bars:
+            raise CorporateActionCoverageError(
+                "Adjusted prices table is empty. Run `trading-firm data import-actions` before backtesting."
+            )
+        adj_last = max(b.trade_date for b in adj_bars)
+        if adj_last != end_d:
+            raise CorporateActionCoverageError(
+                f"Adjusted prices are stale: adjusted last date {adj_last.isoformat()} != "
+                f"raw last date {end_d.isoformat()}. Recompute adjusted_prices before {context}."
+            )
+        adj_meta = self.data_store.get_adjusted_prices_meta()
+        if adj_meta is None:
+            raise CorporateActionCoverageError(
+                f"Refusing {context}: adjusted_prices_meta metadata missing; recompute adjusted prices."
+            )
+        raw_hash_meta = str(adj_meta.get("raw_input_hash") or "").strip()
+        act_hash_meta = str(adj_meta.get("actions_input_hash") or "").strip()
+        adj_method_meta = str(adj_meta.get("adjustment_method") or "").strip()
+        if not raw_hash_meta or not act_hash_meta or not adj_method_meta:
+            raise CorporateActionCoverageError(
+                f"Refusing {context}: adjusted_prices_meta contains blank hash or adjustment_method metadata."
+            )
+        raw_bars = self.data_store.get_raw_ohlcv_bars()
+        actions = self.data_store.get_corporate_actions()
+        expected_raw_hash = compute_raw_inputs_hash(raw_bars)
+        expected_act_hash = compute_actions_inputs_hash(actions)
+        if raw_hash_meta != expected_raw_hash or act_hash_meta != expected_act_hash:
+            raise CorporateActionCoverageError(
+                "Adjusted prices input hash mismatch (stale derived view relative to raw bars or actions)."
+            )
+        expected_method = (
+            DIVIDENDS_EXCLUDED_METHOD
+            if self.config.strategy.dividend_adjustment == "excluded"
+            else TOTAL_RETURN_METHOD
+        )
+        ca_meta = self.data_store.get_corporate_actions_meta()
+        ca_method = str(ca_meta.get("adjustment_method") or "").strip() if ca_meta else ""
+        if adj_method_meta != expected_method or (ca_method and adj_method_meta != ca_method):
+            raise CorporateActionCoverageError(
+                f"Refusing {context}: adjustment_method mismatch "
+                f"(meta='{adj_method_meta}', expected='{expected_method}', ca_meta='{ca_method}')."
+            )
+
+        # F2: recompute unexplained jumps on adjusted bars for index members and require signed waiver.
+        member_set = set(member_syms)
+        member_adj = [b for b in adj_bars if b.symbol.upper() in member_set]
+        jumps, _ = detect_unexplained_jumps(member_adj)
+        if jumps:
+            waivers_by_key: dict[tuple[str, date], bool] = {}
+            for w in self.data_store.get_jump_waivers():
+                sig_ok = self._owner_handle.approval_verifier.verify_payload(
+                    jump_waiver_signing_bytes(w), w.signature
+                )
+                if sig_ok:
+                    waivers_by_key[(w.symbol.upper(), w.trade_date)] = True
+                    self.audit_log.append(
+                        DomainEvent(
+                            event_type="jump_waiver_applied",
+                            actor_id=w.approved_by,
+                            actor_role=ActorRole.OWNER,
+                            payload={
+                                "symbol": w.symbol,
+                                "trade_date": w.trade_date.isoformat(),
+                                "reason": w.reason,
+                            },
+                            severity="WARNING",
+                        )
+                    )
+            unresolved = [
+                f"{j.symbol} {j.trade_date.isoformat()} ({j.change_pct}%)"
+                for j in jumps
+                if not waivers_by_key.get((j.symbol.upper(), j.trade_date), False)
+            ]
+            if unresolved:
+                raise CorporateActionDataError(
+                    "Refusing "
+                    f"{context}: unresolved unexplained jump(s) on adjusted prices without signed owner waiver: "
+                    + ", ".join(unresolved)
+                )
+
+    def _signal_close_matrix(self, *, holdout_guard: HoldoutGuard | None = None) -> Any:
+        adj = self.data_store.get_adjusted_close_matrix(holdout_guard=holdout_guard)
+        if not adj.empty:
+            return adj
+        return self.data_store.get_close_matrix(holdout_guard=holdout_guard)
 
     def run_backtest(
         self,
@@ -430,7 +795,7 @@ class TradingFirm:
                 "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
             )
         if self._enforce_non_synthetic:
-            ensure_non_synthetic(self.data_store.get_provenance(), context="backtest")
+            self._enforce_slice6_data_gates(context="backtest")
 
         clk = self.control_plane.clock
         schedules = self.config.to_domain_cost_schedules()
@@ -442,7 +807,7 @@ class TradingFirm:
 
         if in_sample_only:
             # Physically exclude holdout dates inside the SQLite data access layer (F5).
-            is_close = self.data_store.get_close_matrix(holdout_guard=guard)
+            is_close = self._signal_close_matrix(holdout_guard=guard)
             membership_df = self.data_store.get_membership_df()
             is_bench = self.data_store.get_benchmark(holdout_guard=guard)
             if veto_provider is None:
@@ -523,7 +888,7 @@ class TradingFirm:
             )
 
         # First and only evaluation for this lineage on this holdout split.
-        close_df = self.data_store.get_close_matrix()
+        close_df = self._signal_close_matrix()
         membership_df = self.data_store.get_membership_df()
         benchmark = self.data_store.get_benchmark()
         if veto_provider is None:
@@ -668,15 +1033,25 @@ class TradingFirm:
 
         if self._enforce_non_synthetic:
             try:
-                ensure_non_synthetic(self.data_store.get_provenance(), context="firm.run_cycle")
-            except SyntheticDataRefusedError as exc:
+                self._enforce_slice6_data_gates(context="firm.run_cycle")
+            except (
+                SyntheticDataRefusedError,
+                UnofficialPrimarySourceError,
+                MembershipCoverageError,
+                SurvivorshipLimitExceededError,
+                CorporateActionCoverageError,
+                CorporateActionDataError,
+            ) as exc:
+                is_syn = isinstance(exc, SyntheticDataRefusedError)
+                blocked_status = "BLOCKED_SYNTHETIC_DATA" if is_syn else "BLOCKED_DATA_CORRECTNESS"
+                ev_type = "synthetic_data_blocked" if is_syn else "data_correctness_blocked"
                 msg = str(exc)
                 self.audit_log.append(
                     DomainEvent(
-                        event_type="synthetic_data_blocked",
+                        event_type=ev_type,
                         actor_id="control_layer",
                         actor_role=ActorRole.CONTROL_LAYER,
-                        payload={"error": msg},
+                        payload={"error": msg, "exception_type": type(exc).__name__},
                         run_id=run_id,
                         severity="CRITICAL",
                     )
@@ -684,7 +1059,7 @@ class TradingFirm:
                 report_md = self.ceo.compose_daily_report(
                     goal=goal,
                     run_id=run_id,
-                    status="BLOCKED_SYNTHETIC_DATA",
+                    status=blocked_status,
                     research=None,
                     backtest=None,
                     execution=None,
@@ -697,7 +1072,7 @@ class TradingFirm:
                     run_id=run_id,
                     goal=goal,
                     finished_at=self.control_plane.clock.now_utc(),
-                    status="BLOCKED_SYNTHETIC_DATA",
+                    status=blocked_status,
                     kill_switch_armed=self.kill_switch.is_armed(),
                     escalations=[msg],
                     daily_report_markdown=report_md,
@@ -811,7 +1186,7 @@ class TradingFirm:
 
         # True timestamp of the market price bar actually used (NEVER now_utc!) — B1
         bar_data_timestamp = self.calendar.session_close_utc(latest_bar_day)
-        dec_prices = to_decimal_prices(latest_prices)
+        _, dec_prices = self.data_store.get_latest_prices_decimal()
         announcements = self.data_store.get_announcements()
         data_summary = self.data_store.summary()
 
@@ -1236,9 +1611,9 @@ class TradingFirm:
         return result
 
     def get_status(self) -> dict[str, Any]:
-        _, latest_prices = self.data_store.get_latest_prices()
+        _, latest_prices = self.data_store.get_latest_prices_decimal()
         portfolio: PortfolioSnapshot = to_schema_snapshot(
-            self.order_gate.get_snapshot(to_decimal_prices(latest_prices))
+            self.order_gate.get_snapshot(latest_prices)
         )
         integrity = self.audit_log.verify_integrity()
         return {

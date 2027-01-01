@@ -11,9 +11,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from enum import StrEnum
 
 from trading_firm.domain.calendar import MarketCalendar
+from trading_firm.domain.corporate_actions import CorporateActionType
 
 _Q4 = Decimal("0.0001")
 _Q2 = Decimal("0.01")
@@ -34,17 +34,12 @@ class SyntheticDataRefusedError(PermissionError):
     """Raised when a synthetic dataset enters any production backtest or order-decision path."""
 
 
+class UnofficialPrimarySourceError(PermissionError):
+    """Raised when an unofficial source (such as Yahoo Finance) is configured as primary data."""
+
+
 class CrossValidationMismatchError(ValueError):
     """Raised when primary and secondary price sources diverge beyond configured tolerance."""
-
-
-class CorporateActionType(StrEnum):
-    SPLIT = "SPLIT"
-    BONUS = "BONUS"
-    DIVIDEND = "DIVIDEND"
-    MERGER = "MERGER"
-    DEMERGER = "DEMERGER"
-    SYMBOL_CHANGE = "SYMBOL_CHANGE"
 
 
 @dataclass(frozen=True)
@@ -59,6 +54,7 @@ class DataProvenance:
     content_hash: str
     is_official: bool
     is_synthetic: bool
+    close_methodology_notes: tuple[str, ...] = ()
 
 
 def ensure_non_synthetic(provenance: DataProvenance | None, *, context: str) -> None:
@@ -74,6 +70,18 @@ def ensure_non_synthetic(provenance: DataProvenance | None, *, context: str) -> 
         )
 
 
+def enforce_non_unofficial_primary(provenance: DataProvenance, *, context: str) -> None:
+    """Prevent unofficial sources (e.g. Yahoo Finance) from acting as primary decision data."""
+    if not provenance.is_official or "yahoo" in provenance.source_name.lower():
+        raise UnofficialPrimarySourceError(
+            f"Refusing {context}: '{provenance.source_name}' is unofficial and may be used "
+            f"only as a secondary cross-check, never as primary market data."
+        )
+
+
+__all__ = ["CorporateActionType"]
+
+
 @dataclass(frozen=True)
 class OhlcvBar:
     """Exact Decimal OHLCV bar for a single symbol and trading date."""
@@ -85,6 +93,7 @@ class OhlcvBar:
     low: Decimal
     close: Decimal
     volume: int
+    isin: str = ""
 
 
 @dataclass(frozen=True)
@@ -251,6 +260,7 @@ def compute_bars_hash(bars: Sequence[OhlcvBar]) -> str:
         [
             b.trade_date.isoformat(),
             b.symbol,
+            b.isin,
             str(b.open),
             str(b.high),
             str(b.low),

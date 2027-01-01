@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from trading_firm.domain.costs import compute_india_equity_costs_decimal, quantize_inr, resolve_cost_schedule
 from trading_firm.domain.types import (
+    BrokerOrderLookupResult,
+    BrokerOrderStatus,
     CostSchedule,
     Fill,
     OrderRequest,
@@ -91,6 +93,26 @@ class DecimalPaperBroker:
                     filled_at TEXT NOT NULL
                 )
                 """
+            )
+            dups = conn.execute(
+                """
+                SELECT order_id, COUNT(*) AS cnt
+                FROM dec_paper_fills
+                GROUP BY order_id
+                HAVING COUNT(*) > 1
+                ORDER BY order_id
+                """
+            ).fetchall()
+            if dups:
+                details = ", ".join(f"{r['order_id']} (count={r['cnt']})" for r in dups)
+                raise RuntimeError(
+                    "Cannot apply UNIQUE index idx_dec_paper_fills_order_id on dec_paper_fills: "
+                    f"found duplicate historical order_id row(s): {details}. "
+                    "Remediation: back up the database, reconcile duplicate fills against broker statements, "
+                    "deduplicate or archive offending rows in a reviewed migration, and restart."
+                )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_dec_paper_fills_order_id ON dec_paper_fills (order_id)"
             )
             row = conn.execute("SELECT id FROM dec_paper_account WHERE id = 1").fetchone()
             if row is None:
@@ -302,3 +324,115 @@ class DecimalPaperBroker:
             )
             for r in rows
         ]
+
+    def get_order_status(self, order_id: str) -> BrokerOrderLookupResult:
+        """Authoritative lookup by order_id directly against dec_paper_fills (no limit cap, F5)."""
+        from datetime import datetime
+
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM dec_paper_fills WHERE order_id = ?", (order_id,)
+            ).fetchone()
+        if r is None:
+            return BrokerOrderLookupResult(
+                order_id=order_id,
+                status=BrokerOrderStatus.NOT_FOUND,
+                reason="no_fill_row_for_order_id",
+            )
+        fill = Fill(
+            fill_id=str(r["fill_id"]),
+            order_id=str(r["order_id"]),
+            symbol=str(r["symbol"]),
+            side=OrderSide(str(r["side"])),
+            quantity=int(r["quantity"]),
+            requested_price=Decimal(str(r["requested_price"])),
+            fill_price=Decimal(str(r["fill_price"])),
+            notional_inr=Decimal(str(r["notional_inr"])),
+            total_charges_inr=Decimal(str(r["total_charges_inr"])),
+            slippage_bps=Decimal(str(r["slippage_bps"])),
+            filled_at=datetime.fromisoformat(str(r["filled_at"])),
+        )
+        return BrokerOrderLookupResult(
+            order_id=order_id,
+            status=BrokerOrderStatus.FILLED,
+            fill=fill,
+            reason="fill_found",
+        )
+
+    def apply_corporate_action(self, action: object) -> bool:
+        """Apply a verified corporate action (split, bonus, symbol change) to held positions atomically."""
+        from trading_firm.domain.corporate_actions import (
+            CorporateActionRecord,
+            apply_action_to_position,
+        )
+
+        if not isinstance(action, CorporateActionRecord):
+            raise TypeError("action must be a CorporateActionRecord")
+        now = self._clock.now_utc()
+        sym = action.symbol.upper()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dec_paper_ca_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    applied_at TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    new_symbol TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    old_quantity INTEGER NOT NULL,
+                    new_quantity INTEGER NOT NULL,
+                    old_avg_price TEXT NOT NULL,
+                    new_avg_price TEXT NOT NULL,
+                    reason TEXT NOT NULL
+                )
+                """
+            )
+            row = conn.execute(
+                "SELECT * FROM dec_paper_positions WHERE symbol = ?", (sym,)
+            ).fetchone()
+            if row is None or int(row["quantity"]) == 0:
+                return False
+            old_qty = int(row["quantity"])
+            old_avg = Decimal(str(row["avg_price"]))
+            old_last = Decimal(str(row["last_price"]))
+            adj = apply_action_to_position(
+                symbol=sym, quantity=old_qty, avg_cost=old_avg, action=action
+            )
+            # Adjust last mark price proportionally for splits/bonuses so equity stays continuous.
+            if old_qty > 0 and adj.quantity > 0:
+                new_last = quantize_inr(old_last * Decimal(old_qty) / Decimal(adj.quantity))
+            else:
+                new_last = old_last
+            if adj.new_symbol != sym:
+                conn.execute("DELETE FROM dec_paper_positions WHERE symbol = ?", (sym,))
+            conn.execute(
+                """
+                INSERT INTO dec_paper_positions (symbol, quantity, avg_price, last_price)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    quantity = excluded.quantity,
+                    avg_price = excluded.avg_price,
+                    last_price = excluded.last_price
+                """,
+                (adj.new_symbol, adj.quantity, str(quantize_inr(adj.avg_cost)), str(new_last)),
+            )
+            conn.execute(
+                """
+                INSERT INTO dec_paper_ca_events (
+                    applied_at, symbol, new_symbol, action_type,
+                    old_quantity, new_quantity, old_avg_price, new_avg_price, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now.isoformat(),
+                    sym,
+                    adj.new_symbol,
+                    action.action_type.value,
+                    old_qty,
+                    adj.quantity,
+                    str(old_avg),
+                    str(quantize_inr(adj.avg_cost)),
+                    adj.reason,
+                ),
+            )
+            return adj.applied

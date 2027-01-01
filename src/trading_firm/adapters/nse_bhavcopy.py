@@ -60,6 +60,7 @@ def parse_udiff_bhavcopy_csv(
         trade_day = date.fromisoformat(raw_dt) if raw_dt else expected_date
         if trade_day is None:
             continue
+        isin = str(row.get("ISIN") or "").strip().upper()
         bars.append(
             OhlcvBar(
                 trade_date=trade_day,
@@ -69,6 +70,7 @@ def parse_udiff_bhavcopy_csv(
                 low=Decimal(str(row["LwPric"]).strip()),
                 close=Decimal(str(row["ClsPric"]).strip()),
                 volume=int(Decimal(str(row.get("TtlTradgVol") or "0").strip())),
+                isin=isin,
             )
         )
     return sorted(bars, key=lambda b: (b.trade_date, b.symbol))
@@ -171,6 +173,20 @@ class NseBhavcopyAdapter:
                     all_bars.extend(day_bars)
             cur += timedelta(days=1)
 
+        close_notes: list[str] = []
+        if end_date >= date(2026, 8, 3):
+            close_notes.append(
+                "2026-08-03 CAS phase-1 break (SEBI HO/47/11/11(3)2025-MRD-POD2/I/2765/2026, 16 Jan 2026; "
+                "NSE/CMTR/73362 SOP, NSE/CMTR/75479 mock/go-live): derivative-eligible cash stocks moved from "
+                "last-30-min VWAP close to Closing Auction Session (15:15-15:35 IST; ref VWAP 15:00-15:15)."
+            )
+        if end_date >= date(2026, 12, 7):
+            close_notes.append(
+                "2026-12-07 CAS revision (SEBI HO/47/11/11(3)2025-MRD-POD2/I/23843/2026, 15 Oct 2026; "
+                "NSE/CMTR/77754 mock/go-live, NSE/SURV/77779): 10-min CAS (15:30-15:40 IST; ref VWAP last 15 min of CTS); "
+                "expiring derivatives settle on last-30-min CTS VWAP. Para 4.8 limit/iceberg carry-forward effective 2027-02-08."
+            )
+
         all_bars.sort(key=lambda b: (b.trade_date, b.symbol))
         prov = DataProvenance(
             source_name="nse_udiff_bhavcopy",
@@ -178,12 +194,13 @@ class NseBhavcopyAdapter:
             retrieved_at=self._clock.now_utc(),
             adjustment_method="raw_unadjusted_eod",
             license_note=(
-                "Official NSE India EOD UDiFF bhavcopy archive; verify NSE terms of use "
-                "before redistribution or commercial use."
+                "Official NSE India EOD UDiFF bhavcopy archive; NSE Website Terms of Use prohibit "
+                "systematic/automated scraping without consent — explicit CLI import only unless licensed."
             ),
             content_hash=compute_bars_hash(all_bars),
             is_official=True,
             is_synthetic=False,
+            close_methodology_notes=tuple(close_notes),
         )
         return all_bars, prov
 

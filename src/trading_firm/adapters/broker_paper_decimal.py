@@ -94,6 +94,23 @@ class DecimalPaperBroker:
                 )
                 """
             )
+            dups = conn.execute(
+                """
+                SELECT order_id, COUNT(*) AS cnt
+                FROM dec_paper_fills
+                GROUP BY order_id
+                HAVING COUNT(*) > 1
+                ORDER BY order_id
+                """
+            ).fetchall()
+            if dups:
+                details = ", ".join(f"{r['order_id']} (count={r['cnt']})" for r in dups)
+                raise RuntimeError(
+                    "Cannot apply UNIQUE index idx_dec_paper_fills_order_id on dec_paper_fills: "
+                    f"found duplicate historical order_id row(s): {details}. "
+                    "Remediation: back up the database, reconcile duplicate fills against broker statements, "
+                    "deduplicate or archive offending rows in a reviewed migration, and restart."
+                )
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_dec_paper_fills_order_id ON dec_paper_fills (order_id)"
             )

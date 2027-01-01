@@ -44,7 +44,17 @@ class SqliteIdempotencyStore:
             cols = {
                 str(r[1]) for r in conn.execute("PRAGMA table_info(order_idempotency)").fetchall()
             }
-            for col in ("approval_id", "updated_at", "last_error", "broker_status"):
+            for col in (
+                "approval_id",
+                "updated_at",
+                "last_error",
+                "broker_status",
+                "resolution_kind",
+                "evidence_ref",
+                "evidence_hash",
+                "resolved_by",
+                "resolved_at",
+            ):
                 if col not in cols:
                     conn.execute(
                         f"ALTER TABLE order_idempotency ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
@@ -164,15 +174,72 @@ class SqliteIdempotencyStore:
             )
 
     def mark_confirmed_not_submitted(self, key: str, reason: str, at: datetime) -> None:
+        """Mark ONLY pre-submission CLAIMED rows as CONFIRMED_NOT_SUBMITTED.
+
+        Never call on IN_FLIGHT or UNKNOWN_EXECUTION rows (use mark_owner_override_not_filled).
+        """
         with self._lock, self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE order_idempotency
-                SET status = 'CONFIRMED_NOT_SUBMITTED', last_error = ?, broker_status = 'NOT_FOUND', updated_at = ?
-                WHERE idempotency_key = ?
+                SET status = 'CONFIRMED_NOT_SUBMITTED',
+                    resolution_kind = 'PRE_SUBMIT_ABORT',
+                    last_error = ?,
+                    broker_status = 'NOT_FOUND',
+                    updated_at = ?
+                WHERE idempotency_key = ? AND status = 'CLAIMED'
                 """,
                 (reason, at.isoformat(), key),
             )
+            if (cur.rowcount or 0) != 1:
+                raise ValueError(
+                    f"mark_confirmed_not_submitted('{key}') is permitted ONLY when status is CLAIMED"
+                )
+
+    def mark_owner_override_not_filled(
+        self,
+        key: str,
+        *,
+        evidence_ref: str,
+        evidence_hash: str,
+        resolved_by: str,
+        reason: str,
+        at: datetime,
+    ) -> None:
+        """Record an explicit OWNER_OVERRIDE without falsifying broker_status as NOT_FOUND."""
+        ts = at.isoformat()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE order_idempotency
+                SET status = 'OWNER_OVERRIDDEN_NOT_FILLED',
+                    resolution_kind = 'OWNER_OVERRIDE',
+                    evidence_ref = ?,
+                    evidence_hash = ?,
+                    resolved_by = ?,
+                    resolved_at = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE idempotency_key = ?
+                  AND status IN ('UNKNOWN', 'UNKNOWN_EXECUTION', 'IN_FLIGHT')
+                """,
+                (evidence_ref, evidence_hash, resolved_by, ts, reason, ts, key),
+            )
+            if (cur.rowcount or 0) != 1:
+                raise ValueError(
+                    f"Cannot owner-override idempotency key '{key}': not in an unresolved post-submission state"
+                )
+
+    def get_record(self, key: str) -> dict[str, str] | None:
+        """Return full durable idempotency record for inspection and audit verification."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM order_idempotency WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {k: "" if v is None else str(v) for k, v in dict(row).items()}
 
     def release(self, key: str) -> None:
         """Release ONLY pre-submission CLAIMED rows (never UNKNOWN_EXECUTION/IN_FLIGHT)."""
@@ -253,6 +320,7 @@ class InMemoryIdempotencyStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._items: dict[str, tuple[str, str]] = {}
+        self._meta: dict[str, dict[str, str]] = {}
 
     def exists(self, key: str) -> bool:
         with self._lock:
@@ -263,37 +331,95 @@ class InMemoryIdempotencyStore:
             if key in self._items:
                 return False
             self._items[key] = (order_id, "CLAIMED")
+            self._meta[key] = {"idempotency_key": key, "order_id": order_id, "status": "CLAIMED", "broker_status": ""}
             return True
 
     def mark_in_flight(self, key: str, at: datetime) -> None:
         with self._lock:
             if key in self._items and self._items[key][1] == "CLAIMED":
                 self._items[key] = (self._items[key][0], "IN_FLIGHT")
+                self._meta[key]["status"] = "IN_FLIGHT"
 
     def mark_executed(self, key: str, fill_id: str, executed_at: datetime) -> None:
         with self._lock:
             order_id = self._items.get(key, ("", ""))[0]
             self._items[key] = (order_id, "EXECUTED")
+            self._meta[key] = {
+                **self._meta.get(key, {"idempotency_key": key, "order_id": order_id}),
+                "status": "EXECUTED",
+                "broker_status": "FILLED",
+                "fill_id": fill_id,
+            }
 
     def mark_unknown(self, key: str) -> None:
         with self._lock:
             if key in self._items and self._items[key][1] in ("CLAIMED", "IN_FLIGHT", "UNKNOWN"):
                 self._items[key] = (self._items[key][0], "UNKNOWN_EXECUTION")
+                self._meta[key]["status"] = "UNKNOWN_EXECUTION"
 
     def mark_confirmed_rejected(self, key: str, reason: str, at: datetime) -> None:
         with self._lock:
             order_id = self._items.get(key, ("", ""))[0]
             self._items[key] = (order_id, "CONFIRMED_REJECTED")
+            self._meta[key] = {
+                **self._meta.get(key, {"idempotency_key": key, "order_id": order_id}),
+                "status": "CONFIRMED_REJECTED",
+                "broker_status": "REJECTED",
+                "last_error": reason,
+            }
 
     def mark_confirmed_not_submitted(self, key: str, reason: str, at: datetime) -> None:
         with self._lock:
-            order_id = self._items.get(key, ("", ""))[0]
-            self._items[key] = (order_id, "CONFIRMED_NOT_SUBMITTED")
+            if key not in self._items or self._items[key][1] != "CLAIMED":
+                raise ValueError(
+                    f"mark_confirmed_not_submitted('{key}') is permitted ONLY when status is CLAIMED"
+                )
+            self._items[key] = (self._items[key][0], "CONFIRMED_NOT_SUBMITTED")
+            self._meta[key] = {
+                **self._meta.get(key, {"idempotency_key": key, "order_id": self._items[key][0]}),
+                "status": "CONFIRMED_NOT_SUBMITTED",
+                "resolution_kind": "PRE_SUBMIT_ABORT",
+                "broker_status": "NOT_FOUND",
+                "last_error": reason,
+            }
+
+    def mark_owner_override_not_filled(
+        self,
+        key: str,
+        *,
+        evidence_ref: str,
+        evidence_hash: str,
+        resolved_by: str,
+        reason: str,
+        at: datetime,
+    ) -> None:
+        with self._lock:
+            if key not in self._items or self._items[key][1] not in ("UNKNOWN", "UNKNOWN_EXECUTION", "IN_FLIGHT"):
+                raise ValueError(
+                    f"Cannot owner-override idempotency key '{key}': not in an unresolved post-submission state"
+                )
+            self._items[key] = (self._items[key][0], "OWNER_OVERRIDDEN_NOT_FILLED")
+            self._meta[key] = {
+                **self._meta.get(key, {"idempotency_key": key, "order_id": self._items[key][0], "broker_status": ""}),
+                "status": "OWNER_OVERRIDDEN_NOT_FILLED",
+                "resolution_kind": "OWNER_OVERRIDE",
+                "evidence_ref": evidence_ref,
+                "evidence_hash": evidence_hash,
+                "resolved_by": resolved_by,
+                "resolved_at": at.isoformat(),
+                "last_error": reason,
+            }
+
+    def get_record(self, key: str) -> dict[str, str] | None:
+        with self._lock:
+            rec = self._meta.get(key)
+            return dict(rec) if rec is not None else None
 
     def release(self, key: str) -> None:
         with self._lock:
             if key in self._items and self._items[key][1] == "CLAIMED":
                 del self._items[key]
+                self._meta.pop(key, None)
 
     def list_unresolved(self) -> list[tuple[str, str, str]]:
         with self._lock:

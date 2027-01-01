@@ -241,8 +241,13 @@ def test_order_gate_remaining_branches(tmp_path: Path) -> None:
     idem.try_claim("i_ow", "o_ow", NOW)
     idem.mark_unknown("i_ow")
     with pytest.raises(ValueError, match="confirm_not_filled"):
-        gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=False, note="ok")
-    gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=True, note="Confirmed absent")
+        gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=False, note="ok", evidence_ref="ref-1")
+    with pytest.raises(ValueError, match="evidence_ref"):
+        gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=True, note="ok", evidence_ref="")
+    ev_hash = gate.owner_resolve_unknown(
+        owner_tok, "i_ow", confirm_not_filled=True, note="Confirmed absent", evidence_ref="ticket:ow-1"
+    )
+    assert len(ev_hash) == 64
     assert idem.list_unresolved() == []
 
     # 2. Fresh order + approval after resolution succeeds + get_fills + day rollover + race claim/consume rejection

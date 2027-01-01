@@ -35,3 +35,18 @@
 - No stale, missing-metadata, unverified-factor, float-rounded, or spoofed-receipt dataset can silently pass production gates.
 - No uncertain order execution can be blindly released for duplicate submission even past 500 fills or process crashes.
 - Live-mode execution remains disabled by default; no automated NSE scraping was introduced.
+
+## Slice 6d Amendment (PR #9 Review Safeguards)
+
+1. **Conditional `ApprovalQueue` transitions & pre-claim crash recovery**:
+   - `ALLOWED_APPROVAL_TRANSITIONS` enforces explicit valid state transitions. `expire_stale()`, `decide()`, and `mark_execution_outcome()` execute conditional SQLite `UPDATE ... WHERE approval_id = ? AND status IN (...)` checks verifying `rowcount == 1`.
+   - `TradingFirm.recover_pending_approvals()` scans both `order_idempotency` links and `ApprovalQueue.list_non_terminal()`, reconciling pre-claim `APPROVED` crashes with no idempotency row (`NOT_FOUND` → `BLOCKED` / `PRE_CLAIM_ABORTED`, `FILLED` → `EXECUTED`, `REJECTED` → `BLOCKED`, `WORKING`/`UNAVAILABLE`/error → `UNKNOWN_EXECUTION`).
+2. **Owner override separated from broker-verified status**:
+   - `mark_confirmed_not_submitted()` is restricted strictly to `WHERE status = 'CLAIMED'`.
+   - `OrderGate.owner_resolve_unknown()` requires `confirm_not_filled=True`, non-empty `note`, and non-empty `evidence_ref` (hashed via SHA-256), calls `mark_owner_override_not_filled()` setting `status='OWNER_OVERRIDDEN_NOT_FILLED'` and `resolution_kind='OWNER_OVERRIDE'` without rewriting `broker_status`, keeps the original `idempotency_key` permanently blocked, and emits `owner_overrode_unknown_order` (`broker_verified=False`).
+3. **Broker status & eventual-consistency contract**:
+   - Formalized in `docs/BROKER_STATUS_CONTRACT.md` with reusable contract tests in `tests/test_broker_status_contract.py` (covering `DecimalPaperBroker` and an eventually-consistent fake broker through `NOT_FOUND → WORKING → UNAVAILABLE → FILLED` across restart).
+4. **Fail-closed migration & multi-process concurrency**:
+   - `DecimalPaperBroker._init_schema()` checks `GROUP BY order_id HAVING COUNT(*) > 1` before creating `idx_dec_paper_fills_order_id` and raises an actionable `RuntimeError` listing offending `order_id`s, counts, and remediation steps.
+   - Added 6-process `spawn` concurrency tests verifying `SqliteIdempotencyStore.claim_and_consume()` admits exactly one winner per `idempotency_key` and per `approval_id`.
+

@@ -21,6 +21,17 @@ class IdempotencyStorePort(Protocol):
 
     def mark_confirmed_not_submitted(self, key: str, reason: str, at: datetime) -> None: ...
 
+    def mark_owner_override_not_filled(
+        self,
+        key: str,
+        *,
+        evidence_ref: str,
+        evidence_hash: str,
+        resolved_by: str,
+        reason: str,
+        at: datetime,
+    ) -> None: ...
+
     def release(self, key: str) -> None: ...
 
     def list_unresolved(self) -> list[tuple[str, str, str]]: ...

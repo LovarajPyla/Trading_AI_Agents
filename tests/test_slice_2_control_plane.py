@@ -222,12 +222,13 @@ def test_unresolved_unknown_orders_resolved_by_broker_lookup(
     assert outcomes["ghost_k2"] == "UNKNOWN_EXECUTION"
     assert store.exists("ghost_k2") is True
 
-    # Explicit owner-authorized recovery clears it with audit trail retained
+    # Explicit owner-authorized override records evidence while retaining audit trail & block
     firm.order_gate.owner_resolve_unknown(
         firm.control_plane.owner_handle.actor,
         "ghost_k2",
         confirm_not_filled=True,
         note="Verified absent in broker portal",
+        evidence_ref="portal:ticket-101",
     )
     assert store.exists("ghost_k2") is True
     assert store.list_unresolved() == []

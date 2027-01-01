@@ -135,7 +135,7 @@ def test_f5_unknown_execution_never_auto_released_and_requires_owner_auth(tmp_pa
     broker.get_order_status = _lookup_err  # type: ignore[method-assign]
     assert dict(cp.order_gate.resolve_unresolved_orders())["k_unk"] == "UNKNOWN_EXECUTION"
 
-    # Non-owner CANNOT authorize clearing UNKNOWN_EXECUTION
+    # Non-owner CANNOT authorize overriding UNKNOWN_EXECUTION
     agent_actor = cp.token_service.issue(
         actor_id="agent1",
         role=ActorRole.EXECUTION_DEPT,
@@ -145,14 +145,23 @@ def test_f5_unknown_execution_never_auto_released_and_requires_owner_auth(tmp_pa
         nonce="n_agent_unk",
     )
     with pytest.raises(PermissionError):
-        cp.order_gate.owner_resolve_unknown(agent_actor, "k_unk", confirm_not_filled=True, note="nope")
+        cp.order_gate.owner_resolve_unknown(
+            agent_actor, "k_unk", confirm_not_filled=True, note="nope", evidence_ref="ticket:bad"
+        )
 
-    # Authenticated Owner can explicitly resolve as CONFIRMED_NOT_SUBMITTED (row retained for audit!)
+    # Authenticated Owner can explicitly override with evidence_ref (distinct from broker truth; row retained!)
     cp.order_gate.owner_resolve_unknown(
-        cp.owner_handle.actor, "k_unk", confirm_not_filled=True, note="Confirmed absent in broker portal"
+        cp.owner_handle.actor,
+        "k_unk",
+        confirm_not_filled=True,
+        note="Confirmed absent in broker portal",
+        evidence_ref="portal:INC-6C",
     )
     assert cp.idempotency.list_unresolved() == []
     assert cp.idempotency.exists("k_unk") is True
+    rec = cp.idempotency.get_record("k_unk")
+    assert rec is not None and rec["status"] == "OWNER_OVERRIDDEN_NOT_FILLED"
+    assert rec["resolution_kind"] == "OWNER_OVERRIDE"
 
 
 def test_f5_paper_broker_unique_order_id_refuses_double_fill(tmp_path: Path) -> None:

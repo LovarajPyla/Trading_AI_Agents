@@ -90,27 +90,33 @@ class ApprovalQueue:
             run_id=row["run_id"],
         )
 
+    ALLOWED_APPROVAL_TRANSITIONS: dict[str, frozenset[str]] = {
+        "PENDING": frozenset({"APPROVED", "REJECTED", "EXPIRED", "BLOCKED"}),
+        "APPROVED": frozenset({"IN_FLIGHT", "UNKNOWN_EXECUTION", "EXECUTED", "BLOCKED"}),
+        "IN_FLIGHT": frozenset({"UNKNOWN_EXECUTION", "EXECUTED", "BLOCKED"}),
+        "UNKNOWN_EXECUTION": frozenset({"UNKNOWN_EXECUTION", "EXECUTED", "BLOCKED"}),
+    }
+
     def expire_stale(self) -> int:
         now = self._clock.now_utc()
+        expired_ids: list[str] = []
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT approval_id, expires_at FROM approvals WHERE status = 'PENDING'"
             ).fetchall()
-            expired_ids = [
-                r["approval_id"]
-                for r in rows
-                if datetime.fromisoformat(r["expires_at"]) <= now
-            ]
-            for aid in expired_ids:
-                conn.execute(
-                    """
-                    UPDATE approvals
-                    SET status = 'EXPIRED', decided_at = ?, decided_by = 'system',
-                        decision_note = 'Auto-rejected: no Owner response before timeout'
-                    WHERE approval_id = ?
-                    """,
-                    (now.isoformat(), aid),
-                )
+            for r in rows:
+                if datetime.fromisoformat(r["expires_at"]) <= now:
+                    cur = conn.execute(
+                        """
+                        UPDATE approvals
+                        SET status = 'EXPIRED', decided_at = ?, decided_by = 'system',
+                            decision_note = 'Auto-rejected: no Owner response before timeout'
+                        WHERE approval_id = ? AND status = 'PENDING'
+                        """,
+                        (now.isoformat(), r["approval_id"]),
+                    )
+                    if (cur.rowcount or 0) == 1:
+                        expired_ids.append(r["approval_id"])
         for aid in expired_ids:
             self.audit_log.append(
                 DomainEvent(
@@ -211,6 +217,20 @@ class ApprovalQueue:
             rows = conn.execute(query, params).fetchall()
         return [self._row_to_item(r) for r in rows]
 
+    def list_non_terminal(self, limit: int = 200) -> list[ApprovalItem]:
+        """Return approvals still awaiting or recovering from execution."""
+        self.expire_stale()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM approvals
+                WHERE status IN ('APPROVED', 'IN_FLIGHT', 'UNKNOWN_EXECUTION')
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_item(r) for r in rows]
+
     def decide(
         self,
         approval_id: str,
@@ -244,14 +264,23 @@ class ApprovalQueue:
         new_status = "APPROVED" if approve else "REJECTED"
         now = self._clock.now_utc()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE approvals
                 SET status = ?, decided_at = ?, decided_by = ?, decision_note = ?
-                WHERE approval_id = ?
+                WHERE approval_id = ? AND status = 'PENDING'
                 """,
                 (new_status, now.isoformat(), actor.value, note, approval_id),
             )
+            if (cur.rowcount or 0) != 1:
+                row = conn.execute(
+                    "SELECT status FROM approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Approval item '{approval_id}' not found")
+                raise ValueError(
+                    f"Approval item '{approval_id}' is already {row['status']} (concurrent update rejected)"
+                )
         role = ActorRole(actor.value)
         self.audit_log.append(
             DomainEvent(
@@ -277,14 +306,24 @@ class ApprovalQueue:
         note: str = "",
     ) -> ApprovalItem:
         with self._lock, self._connect() as conn:
-            conn.execute(
+            row = conn.execute(
+                "SELECT status FROM approvals WHERE approval_id = ?", (approval_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Approval item '{approval_id}' not found")
+            current_status = str(row["status"])
+            if status not in self.ALLOWED_APPROVAL_TRANSITIONS.get(current_status, frozenset()):
+                raise ValueError(
+                    f"Invalid approval transition for '{approval_id}': {current_status} -> {status}"
+                )
+            cur = conn.execute(
                 """
                 UPDATE approvals
                 SET status = ?,
                     gate_result_json = COALESCE(?, gate_result_json),
                     fill_json = COALESCE(?, fill_json),
                     decision_note = CASE WHEN ? != '' THEN ? ELSE decision_note END
-                WHERE approval_id = ?
+                WHERE approval_id = ? AND status = ?
                 """,
                 (
                     status,
@@ -293,8 +332,13 @@ class ApprovalQueue:
                     note,
                     note,
                     approval_id,
+                    current_status,
                 ),
             )
+            if (cur.rowcount or 0) != 1:
+                raise ValueError(
+                    f"Concurrent approval update conflict for '{approval_id}': {current_status} -> {status}"
+                )
         updated = self.get(approval_id)
         if updated is None:
             raise RuntimeError(

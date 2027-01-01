@@ -382,13 +382,19 @@ class TradingFirm:
         )
 
     def recover_pending_approvals(self) -> dict[str, str]:
-        """Synchronize IN_FLIGHT / UNKNOWN_EXECUTION / APPROVED approvals with broker truth (F5)."""
+        """Synchronize APPROVED / IN_FLIGHT / UNKNOWN_EXECUTION approvals with broker truth (F5/6d).
+
+        Covers crash windows both AFTER and BEFORE an ``order_idempotency`` claim exists.
+        Never auto-retries ambiguous or pre-claim aborted orders.
+        """
         from trading_firm.domain.types import BrokerOrderStatus
 
         outcomes = dict(self.order_gate.resolve_unresolved_orders())
+        linked_approval_ids: set[str] = set()
         for key, order_id, approval_id, status in self.control_plane.idempotency.list_approval_links():
             if not approval_id:
                 continue
+            linked_approval_ids.add(approval_id)
             item = self.approvals.get(approval_id)
             if item is None or item.status in ("EXECUTED", "BLOCKED", "REJECTED", "EXPIRED"):
                 continue
@@ -410,9 +416,36 @@ class TradingFirm:
                     note=f"Recovered confirmed broker rejection for {order_id}",
                 )
                 outcomes[key] = "CONFIRMED_REJECTED"
+            elif status == "OWNER_OVERRIDDEN_NOT_FILLED":
+                self.approvals.mark_execution_outcome(
+                    approval_id,
+                    status="BLOCKED",
+                    note=(
+                        f"Owner override (NOT broker-verified) for {order_id}; "
+                        "original idempotency key remains blocked, fresh approval required"
+                    ),
+                )
+                outcomes[key] = "OWNER_OVERRIDDEN_NOT_FILLED"
+            elif status == "CONFIRMED_NOT_SUBMITTED":
+                self.approvals.mark_execution_outcome(
+                    approval_id,
+                    status="BLOCKED",
+                    note=(
+                        f"Recovered confirmed pre-submission abort for {order_id}; "
+                        "re-approval required (never auto-retried)"
+                    ),
+                )
+                outcomes[key] = "CONFIRMED_NOT_SUBMITTED"
             elif status in ("UNKNOWN_EXECUTION", "IN_FLIGHT", "CLAIMED"):
-                lookup = self.control_plane.order_gate.get_order_status(order_id)
-                if getattr(lookup, "status", None) == BrokerOrderStatus.FILLED and getattr(lookup, "fill", None) is not None:
+                try:
+                    lookup = self.control_plane.order_gate.get_order_status(order_id)
+                except Exception:  # noqa: BLE001
+                    lookup = None
+                if (
+                    lookup is not None
+                    and getattr(lookup, "status", None) == BrokerOrderStatus.FILLED
+                    and getattr(lookup, "fill", None) is not None
+                ):
                     self.approvals.mark_execution_outcome(
                         approval_id,
                         status="EXECUTED",
@@ -420,6 +453,13 @@ class TradingFirm:
                         note=f"Recovered confirmed fill for {order_id}",
                     )
                     outcomes[key] = "EXECUTED"
+                elif lookup is not None and getattr(lookup, "status", None) == BrokerOrderStatus.REJECTED:
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="BLOCKED",
+                        note=f"Recovered confirmed broker rejection for {order_id}",
+                    )
+                    outcomes[key] = "CONFIRMED_REJECTED"
                 else:
                     self.approvals.mark_execution_outcome(
                         approval_id,
@@ -427,6 +467,60 @@ class TradingFirm:
                         note=f"Uncertain execution for {order_id}; awaiting authoritative broker evidence",
                     )
                     outcomes[key] = "UNKNOWN_EXECUTION"
+
+        # Pre-claim recovery: approvals left APPROVED/IN_FLIGHT/UNKNOWN_EXECUTION with NO idempotency row.
+        for item in self.approvals.list_non_terminal():
+            if item.approval_id in linked_approval_ids:
+                continue
+            if item.kind != "order" or item.order is None:
+                continue
+            oid = item.order.order_id
+            ikey = item.order.idempotency_key
+            try:
+                lookup = self.control_plane.order_gate.get_order_status(oid)
+            except Exception:  # noqa: BLE001
+                self.approvals.mark_execution_outcome(
+                    item.approval_id,
+                    status="UNKNOWN_EXECUTION",
+                    note=f"Lookup error during pre-claim recovery for {oid}; awaiting broker evidence",
+                )
+                outcomes[ikey] = "UNKNOWN_EXECUTION"
+                continue
+            st = getattr(lookup, "status", None)
+            fill_obj = getattr(lookup, "fill", None)
+            if st == BrokerOrderStatus.FILLED and fill_obj is not None:
+                self.approvals.mark_execution_outcome(
+                    item.approval_id,
+                    status="EXECUTED",
+                    fill=to_schema_fill(fill_obj),
+                    note=f"Recovered confirmed fill for unlinked approval {oid}",
+                )
+                outcomes[ikey] = "EXECUTED"
+            elif st == BrokerOrderStatus.REJECTED:
+                self.approvals.mark_execution_outcome(
+                    item.approval_id,
+                    status="BLOCKED",
+                    note=f"Recovered confirmed broker rejection for unlinked approval {oid}",
+                )
+                outcomes[ikey] = "CONFIRMED_REJECTED"
+            elif st == BrokerOrderStatus.NOT_FOUND and item.status == "APPROVED":
+                # No idempotency claim row ever existed AND never transitioned IN_FLIGHT.
+                self.approvals.mark_execution_outcome(
+                    item.approval_id,
+                    status="BLOCKED",
+                    note=(
+                        f"Recovered pre-claim crash for {oid}: no idempotency claim exists and broker reports "
+                        "NOT_FOUND; re-approval required (never auto-retried)"
+                    ),
+                )
+                outcomes[ikey] = "PRE_CLAIM_ABORTED"
+            else:
+                self.approvals.mark_execution_outcome(
+                    item.approval_id,
+                    status="UNKNOWN_EXECUTION",
+                    note=f"Uncertain unlinked approval {oid} (status={item.status}); awaiting broker evidence",
+                )
+                outcomes[ikey] = "UNKNOWN_EXECUTION"
         return outcomes
 
     # ---- Full Firm Operations ----

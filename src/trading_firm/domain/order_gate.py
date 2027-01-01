@@ -11,6 +11,7 @@ Enforces:
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections import deque
 from decimal import Decimal
@@ -177,22 +178,56 @@ class OrderGate:
         *,
         confirm_not_filled: bool,
         note: str,
-    ) -> None:
-        """Explicit owner-authorized resolution of an UNKNOWN_EXECUTION record (audit trail retained)."""
+        evidence_ref: str,
+        evidence_payload: str = "",
+        evidence_hash: str = "",
+    ) -> str:
+        """Record an explicit OWNER_OVERRIDE for an UNKNOWN_EXECUTION record.
+
+        Distinguishes owner-authorized override from independently verified broker truth:
+        calls ``mark_owner_override_not_filled`` (never ``mark_confirmed_not_submitted``),
+        keeps the original ``idempotency_key`` permanently blocked, and records evidence
+        reference, SHA-256 hash, actor, timestamp, and reason in the signed audit log.
+        """
         now = self._clock.now_utc()
         ident = self._tokens.verify(owner, PermissionAction.APPROVE_ORDERS, now)
-        if not confirm_not_filled or not note.strip():
-            raise ValueError("confirm_not_filled=True and non-empty note are required")
-        self._idempotency.mark_confirmed_not_submitted(idempotency_key, note.strip(), now)
+        ref = evidence_ref.strip()
+        reason = note.strip()
+        if not confirm_not_filled or not reason or not ref:
+            raise ValueError(
+                "confirm_not_filled=True, non-empty note, and non-empty evidence_ref are required"
+            )
+        resolved_hash = (
+            evidence_hash.strip()
+            or hashlib.sha256((evidence_payload or ref).encode("utf-8")).hexdigest()
+        )
+        self._idempotency.mark_owner_override_not_filled(
+            idempotency_key,
+            evidence_ref=ref,
+            evidence_hash=resolved_hash,
+            resolved_by=ident.actor_id,
+            reason=reason,
+            at=now,
+        )
         self._audit.append(
             DomainEvent(
-                event_type="owner_resolved_unknown_order",
+                event_type="owner_overrode_unknown_order",
                 actor_id=ident.actor_id,
                 actor_role=ident.role,
-                payload={"idempotency_key": idempotency_key, "note": note.strip()},
+                payload={
+                    "idempotency_key": idempotency_key,
+                    "decision": "OWNER_OVERRIDDEN_NOT_FILLED",
+                    "resolution_kind": "OWNER_OVERRIDE",
+                    "broker_verified": False,
+                    "evidence_ref": ref,
+                    "evidence_hash": resolved_hash,
+                    "reason": reason,
+                    "resolved_at": now.isoformat(),
+                },
                 severity="WARNING",
             )
         )
+        return resolved_hash
 
     def reconcile(self) -> tuple[bool, tuple[str, ...]]:
         snap = self._broker.get_snapshot()

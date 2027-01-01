@@ -309,7 +309,12 @@ def create_app(
 
     @application.post("/api/backtest/run", dependencies=[Depends(require_csrf)])
     def run_backtest() -> dict[str, Any]:
-        rep = instance.run_backtest(in_sample_only=False)
+        from trading_firm.domain.holdout import HoldoutAlreadyUsedError
+
+        try:
+            rep = instance.run_backtest(in_sample_only=False)
+        except HoldoutAlreadyUsedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return rep.model_dump(mode="json")
 
     @application.post("/api/approvals/{approval_id}/decide", dependencies=[Depends(require_csrf)])

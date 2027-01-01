@@ -80,6 +80,8 @@ class StrategyConfig(BaseModel):
     holdout_split_ratio: float = 0.25
     holdout_start: date = date(2025, 9, 23)
     enable_ai_veto: bool = True
+    veto_lag_days: int = 1
+    veto_expiry_days: int = 30
 
 
 class CostModelConfig(BaseModel):

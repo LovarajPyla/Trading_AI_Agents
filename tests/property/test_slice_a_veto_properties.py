@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 from trading_firm.adapters.clock import FixedClock
 from trading_firm.config import load_config
 from trading_firm.data.sample_data import generate_sample_market_data
+from trading_firm.domain.veto import EMPTY_VETO_PROVIDER, PointInTimeVetoProvider, VetoEvent
 from trading_firm.strategy.backtester import run_backtest_suite
 from trading_firm.strategy.momentum import compute_momentum_target_weights
 
@@ -23,11 +24,20 @@ _FIXTURE_PRICES, _FIXTURE_MEMBERSHIP, _FIXTURE_BENCH, _FIXTURE_ANN = generate_sa
     seed=42, n_days=900
 )
 _FIXTURE_CLOSE = _FIXTURE_PRICES.pivot(index="date", columns="symbol", values="close").sort_index()
-_FIXTURE_VETOS = {a["symbol"] for a in _FIXTURE_ANN if a.get("veto")}
+_FIXTURE_VETO_EVENTS = tuple(
+    VetoEvent(
+        symbol=str(a["symbol"]),
+        published_at=date.fromisoformat(str(a["date"])),
+        reason=str(a.get("event_type", "adverse_sentiment_veto")),
+    )
+    for a in _FIXTURE_ANN
+    if a.get("veto")
+)
+_FIXTURE_VETOS = {ev.symbol for ev in _FIXTURE_VETO_EVENTS}
 
 
 def _load_fixture_data():
-    return _FIXTURE_CLOSE, _FIXTURE_MEMBERSHIP, _FIXTURE_BENCH, _FIXTURE_VETOS
+    return _FIXTURE_CLOSE, _FIXTURE_MEMBERSHIP, _FIXTURE_BENCH, _FIXTURE_VETO_EVENTS
 
 
 def test_d1_zero_vetoes_produce_identical_runs_and_accurate_counts() -> None:
@@ -44,7 +54,7 @@ def test_d1_zero_vetoes_produce_identical_runs_and_accurate_counts() -> None:
         cfg.costs,
         cost_schedules=schedules,
         holdout_start=date(2025, 9, 23),
-        veto_symbols=set(),
+        veto_provider=EMPTY_VETO_PROVIDER,
         clock=clk,
     )
     assert rep_empty.no_veto_comparison is not None
@@ -61,8 +71,13 @@ def test_d1_zero_vetoes_produce_identical_runs_and_accurate_counts() -> None:
 def test_d1_segment_veto_counts_and_trade_ledger_match_source_of_truth() -> None:
     cfg = _FIXTURE_CFG
     schedules = cfg.to_domain_cost_schedules()
-    close_df, membership_df, benchmark, vetos = _load_fixture_data()
+    close_df, membership_df, benchmark, veto_events = _load_fixture_data()
     clk = FixedClock(datetime(2026, 6, 15, 5, 0, tzinfo=UTC))
+    provider = PointInTimeVetoProvider(
+        veto_events,
+        lag_days=cfg.strategy.veto_lag_days,
+        expiry_days=cfg.strategy.veto_expiry_days,
+    )
 
     rep = run_backtest_suite(
         close_df,
@@ -72,7 +87,7 @@ def test_d1_segment_veto_counts_and_trade_ledger_match_source_of_truth() -> None
         cfg.costs,
         cost_schedules=schedules,
         holdout_start=date(2025, 9, 23),
-        veto_symbols=vetos,
+        veto_provider=provider,
         clock=clk,
     )
     assert rep.no_veto_comparison is not None
@@ -81,7 +96,7 @@ def test_d1_segment_veto_counts_and_trade_ledger_match_source_of_truth() -> None
         rep.in_sample.vetoed_signals + rep.unseen_holdout.vetoed_signals
         == rep.full_period.vetoed_signals
     )
-    assert all(t["symbol"] in vetos for t in rep.vetoed_trades)
+    assert all(t["symbol"] in _FIXTURE_VETOS for t in rep.vetoed_trades)
     if rep.full_period.vetoed_signals > 0:
         assert len(rep.vetoed_symbols) >= 1
 
@@ -94,15 +109,22 @@ def test_property_veto_only_removes_never_substitutes_or_upsizes(veto_mask: list
     cfg = _FIXTURE_CFG
     close_df, membership_df, _, _ = _load_fixture_data()
     as_of = str(close_df.index[-1])
+    as_of_d = date.fromisoformat(as_of)
     base_weights, base_vetoed = compute_momentum_target_weights(
-        close_df, membership_df, as_of, 0.12, cfg.strategy, veto_symbols=set()
+        close_df, membership_df, as_of, 0.12, cfg.strategy, veto_provider=EMPTY_VETO_PROVIDER
     )
     assert base_vetoed == []
     base_syms = sorted(base_weights.keys())
     veto_set = {sym for sym, flag in zip(base_syms, veto_mask, strict=False) if flag}
+    # Publish active vetoes dated as_of with lag=0 so they are live on as_of.
+    provider = PointInTimeVetoProvider(
+        [VetoEvent(symbol=sym, published_at=as_of_d) for sym in veto_set],
+        lag_days=0,
+        expiry_days=5,
+    )
 
     vetoed_weights, vetoed_hit = compute_momentum_target_weights(
-        close_df, membership_df, as_of, 0.12, cfg.strategy, veto_symbols=veto_set
+        close_df, membership_df, as_of, 0.12, cfg.strategy, veto_provider=provider
     )
     # 1. Veto NEVER adds any symbol not in the unvetoed top-N basket (no #13 substitution!)
     assert set(vetoed_weights.keys()).issubset(set(base_weights.keys()))

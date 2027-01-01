@@ -27,4 +27,4 @@ jobs:
       - name: Tests with coverage gates (100% branch on safety-critical modules)
         run: |
           pytest --cov=trading_firm.domain --cov=trading_firm.ports --cov=trading_firm.adapters --cov=trading_firm.bootstrap --cov-report=term-missing
-          pytest --cov=trading_firm.domain.order_gate --cov=trading_firm.domain.risk_checks --cov=trading_firm.domain.web_auth --cov=trading_firm.domain.calendar --cov=trading_firm.adapters.web_auth --cov-branch --cov-fail-under=100 tests/
+          pytest --cov=trading_firm.domain.order_gate --cov=trading_firm.domain.risk_checks --cov=trading_firm.domain.web_auth --cov=trading_firm.domain.calendar --cov=trading_firm.domain.veto --cov=trading_firm.domain.holdout --cov=trading_firm.adapters.web_auth --cov-branch --cov-fail-under=100 tests/

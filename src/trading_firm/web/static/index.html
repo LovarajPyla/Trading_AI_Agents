@@ -518,17 +518,22 @@ function renderBacktest(bt) {
     ['Future-Invariant', bt.future_invariance_passed, bt.future_invariance_passed ? 'badge-green' : 'badge-red'],
     ['PIT Universe', bt.pit_membership_used, bt.pit_membership_used ? 'badge-green' : 'badge-red'],
   ].map(([k, ok, cls]) => `<span class="badge ${cls}">${k}: ${ok?'PASS':'FAIL'}</span>`).join(' ')
-    + ` <span class="badge ${hBadgeCls}">Holdout: ${esc(hStatus)}</span>`;
+    + ` <span class="badge ${hBadgeCls}">Holdout: ${esc(hStatus)}</span>`
+    + (bt.code_hash ? ` <span class="badge badge-muted">Code: ${esc(bt.code_hash.slice(0, 10))}</span>` : '');
 
   const f = bt.full_period, ins = bt.in_sample, h = bt.unseen_holdout, nv = bt.no_veto_comparison;
   const affected = (bt.vetoed_symbols || []).join(', ') || 'none';
+  const pitNote = `PIT lag ${bt.veto_lag_days ?? 1}d / exp ${bt.veto_expiry_days ?? 30}d`;
   const vetoSub = nv
-    ? `With veto ${f.total_return_pct.toFixed(2)}% vs No-veto ${nv.total_return_pct.toFixed(2)}% · ${esc(affected)}`
-    : `Affected: ${esc(affected)}`;
+    ? `With veto ${f.total_return_pct.toFixed(2)}% vs No-veto ${nv.total_return_pct.toFixed(2)}% · ${esc(affected)} · ${pitNote}`
+    : `Affected: ${esc(affected)} · ${pitNote}`;
   const holdVal = bt.in_sample_only ? 'SEALED' : `${h.total_return_pct>=0?'+':''}${h.total_return_pct.toFixed(2)}%`;
+  const usedNote = bt.holdout_reused_from_seal && bt.evaluated_at
+    ? ` · already used on ${esc(bt.evaluated_at.slice(0, 10))} (sealed)`
+    : (hStatus === 'SEALED_USED' && bt.evaluated_at ? ` · sealed on ${esc(bt.evaluated_at.slice(0, 10))}` : '');
   const holdSub = bt.in_sample_only
     ? `In-sample ceiling < ${esc(bt.holdout_start || 'cutoff')} (HoldoutGuard active)`
-    : `Bench ${h.benchmark_return_pct.toFixed(2)}% · ${h.start_date} → ${h.end_date} · Vetoed: ${h.vetoed_signals}`;
+    : `Bench ${h.benchmark_return_pct.toFixed(2)}% · ${h.start_date} → ${h.end_date} · Vetoed: ${h.vetoed_signals}${usedNote}`;
   $('btMetricsGrid').innerHTML = [
     ['Full Period Return', `${f.total_return_pct>=0?'+':''}${f.total_return_pct.toFixed(2)}%`, `Bench ${f.benchmark_return_pct.toFixed(2)}% · Sharpe ${f.sharpe_ratio.toFixed(2)}`],
     ['Unseen Holdout', holdVal, holdSub],

@@ -240,6 +240,12 @@ class BacktestReport(BaseModel):
     holdout_reused_from_seal: bool = False
     code_hash: str = ""
     data_snapshot_hash: str = ""
+    data_source_name: str = ""
+    data_is_official: bool = False
+    data_is_synthetic: bool = False
+    data_adjustment_method: str = ""
+    survivorship_warning: str = ""
+    limitations: list[str] = Field(default_factory=list)
     veto_lag_days: int = 1
     veto_expiry_days: int = 30
     in_sample_only: bool = False

@@ -308,5 +308,73 @@ def serve(
     uvicorn.run(application, host=host, port=port, reload=False)
 
 
+data_app = typer.Typer(
+    name="data",
+    help="Inspect real market data provenance and import official NSE UDiFF EOD bhavcopy archives",
+    no_args_is_help=True,
+)
+app.add_typer(data_app, name="data")
+
+
+@data_app.command("status")
+def data_status(root: RootOpt = None) -> None:
+    """Show market data provenance, date range, official/synthetic flags, and survivorship warning."""
+    firm = _load_firm(root)
+    summary = firm.data_store.summary()
+    synth_flag = "[red bold]YES — REFUSED IN PRODUCTION[/red bold]" if summary["is_synthetic"] else "[green]NO[/green]"
+    official_flag = "[green]YES[/green]" if summary["is_official"] else "[yellow]NO[/yellow]"
+    console.print(
+        Panel(
+            f"Source: [bold]{summary['source_name']}[/bold]  |  Official: {official_flag}  |  Synthetic: {synth_flag}\n"
+            f"Dates: {summary['start_date'] or 'empty'} → {summary['end_date'] or 'empty'} "
+            f"({summary['trading_days']} sessions, {summary['symbols_count']} symbols)\n"
+            f"Survivorship: {summary['survivorship_warning'] or 'N/A'}",
+            title="Market Data Provenance Status",
+        )
+    )
+
+
+@data_app.command("import-bhavcopy")
+def import_bhavcopy(
+    start: str = typer.Option(..., help="Start date YYYY-MM-DD"),
+    end: str = typer.Option(..., help="End date YYYY-MM-DD"),
+    symbols: str = typer.Option("", help="Comma-separated symbol filter (empty = all EQ symbols)"),
+    cache_dir: str = typer.Option("data/nse_cache", help="Local cache directory for raw NSE ZIP archives"),
+    snapshot_dir: str = typer.Option("data/snapshots", help="Immutable content-hashed snapshot directory"),
+    root: RootOpt = None,
+) -> None:
+    """Download official NSE UDiFF EOD bhavcopy ZIPs, run quality gates, save immutable snapshot, and load DB."""
+    from datetime import date
+
+    from trading_firm.adapters.nse_bhavcopy import NseBhavcopyAdapter
+    from trading_firm.adapters.snapshot_store import ImmutableSnapshotStore
+    from trading_firm.domain.market_data import run_data_quality_gates
+
+    firm = _load_firm(root)
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] or None
+    adapter = NseBhavcopyAdapter(cache_dir=firm.config.root_dir / cache_dir, clock=firm.control_plane.clock)
+    bars, prov = adapter.fetch_eod_bars(
+        start_date=date.fromisoformat(start),
+        end_date=date.fromisoformat(end),
+        symbols=sym_list,
+    )
+    if not bars:
+        console.print("[yellow]No EQ bars found for the requested date range.[/yellow]")
+        raise typer.Exit(code=1)
+    quality = run_data_quality_gates(bars, firm.calendar)
+    if not quality.passed:
+        console.print(f"[red bold]Data quality gate FAILED:[/red bold] dupes={quality.duplicate_rows}, non_pos={quality.non_positive_price_rows}")
+        raise typer.Exit(code=1)
+    snap_hash, snap_path = ImmutableSnapshotStore(firm.config.root_dir / snapshot_dir).save_snapshot(
+        bars, prov, quality
+    )
+    firm.data_store.load_ohlcv_bars(bars, prov)
+    console.print(
+        f"[green bold]Imported {len(bars)} real NSE bars[/green bold] ({prov.source_name}, official={prov.is_official})\n"
+        f"Snapshot: {snap_hash[:16]} → {snap_path}\n"
+        + (f"Warnings: {'; '.join(quality.warnings)}" if quality.warnings else "Quality warnings: none")
+    )
+
+
 if __name__ == "__main__":
     app()

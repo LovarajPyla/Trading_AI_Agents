@@ -50,3 +50,19 @@
    - `DecimalPaperBroker._init_schema()` checks `GROUP BY order_id HAVING COUNT(*) > 1` before creating `idx_dec_paper_fills_order_id` and raises an actionable `RuntimeError` listing offending `order_id`s, counts, and remediation steps.
    - Added 6-process `spawn` concurrency tests verifying `SqliteIdempotencyStore.claim_and_consume()` admits exactly one winner per `idempotency_key` and per `approval_id`.
 
+## Slice 6e Amendment (Final Safety Review Findings)
+
+1. **Terminal-state CAS on all idempotency mutations**:
+   - Added `IdempotencyTransitionError(ValueError)` and enforced conditional SQLite `UPDATE` with `rowcount == 1` across `mark_in_flight`, `mark_executed`, `mark_confirmed_rejected`, `mark_unknown`, `mark_confirmed_not_submitted`, `mark_owner_override_not_filled`, and `mark_owner_override_with_audit`.
+   - Terminal states (`EXECUTED`, `CONFIRMED_REJECTED`, `CONFIRMED_NOT_SUBMITTED`, `OWNER_OVERRIDDEN_NOT_FILLED`) can never be overwritten by stale recovery workers or competing terminal transitions; original `idempotency_key` rows remain preserved.
+2. **Evidence integrity (`OrderGate.owner_resolve_unknown`)**:
+   - Requires non-empty actual `evidence_payload` content (rejects empty content or `evidence_ref` alone).
+   - Computes SHA-256 internally; never trusts caller-supplied hashes (validates 64-hex format and rejects mismatched hashes via `hmac.compare_digest`).
+   - Persists `evidence_content`, `evidence_hash`, and `evidence_hash_alg='sha256'` alongside `broker_verified=False` in both `order_idempotency` and the signed audit event. Exposes pure `verify_evidence_integrity()`.
+3. **Atomic owner override + signed audit**:
+   - Single-DB path (`SqliteIdempotencyStore` + same-DB `SqliteAuditLog`) executes the conditional `UPDATE order_idempotency` and `append_on_connection()` inside ONE `BEGIN IMMEDIATE` transaction, publishing the external anchor strictly after `COMMIT` (`ensure_anchor_synced()` repairs post-COMMIT anchor lag).
+   - Separate-DB / non-SQLite audit backends write the override and a durable `audit_outbox` row in ONE `BEGIN IMMEDIATE` transaction and replay via `flush_audit_outbox()`.
+4. **Resilient recovery (`recover_pending_approvals_detailed`)**:
+   - Flushes pending outbox entries and syncs the anchor first, re-reads latest durable idempotency and approval states before each transition, handles CAS conflicts cleanly without aborting unrelated approvals, preserves `UNKNOWN_EXECUTION` on ambiguous lookups, and returns a typed `RecoveryReport(outcomes, errors, conflicts)` (`recover_pending_approvals()` returns `outcomes`).
+
+

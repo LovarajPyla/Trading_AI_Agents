@@ -399,3 +399,17 @@ class IntegrityReport:
     entry_count: int
     anchored_seq: int | None
     detail: str
+
+
+class IdempotencyTransitionError(ValueError):
+    """Raised when a conditional idempotency CAS transition fails (e.g. terminal state or race)."""
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """Explicit per-record summary returned by resilient recovery runs."""
+
+    outcomes: dict[str, str]
+    errors: dict[str, str]
+    conflicts: dict[str, str]
+

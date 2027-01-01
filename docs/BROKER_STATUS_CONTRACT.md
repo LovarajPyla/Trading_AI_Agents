@@ -31,8 +31,9 @@ It must **not** rely on a capped recent-fills list (e.g., `limit=500`), because 
   - `status = 'OWNER_OVERRIDDEN_NOT_FILLED'` (never `CONFIRMED_NOT_SUBMITTED`)
   - `resolution_kind = 'OWNER_OVERRIDE'` (never misrepresented as broker-verified truth)
   - Existing `broker_status` left untouched (never rewritten to `'NOT_FOUND'`)
-  - Non-empty `evidence_ref` + SHA-256 `evidence_hash` + `resolved_by` + `resolved_at` + `reason`
-  - Signed audit event `owner_overrode_unknown_order` with `broker_verified: false`
+  - Non-empty `evidence_ref`, non-empty verifiable `evidence_payload`, internally computed SHA-256 `evidence_hash` (caller hashes are never trusted and mismatched/malformed hashes are rejected), persisted `evidence_content` + `evidence_hash_alg='sha256'`, `resolved_by`, `resolved_at`, and `reason`
+  - Signed audit event `owner_overrode_unknown_order` with `broker_verified: false`, committed atomically with the override in ONE SQLite `BEGIN IMMEDIATE` transaction (or via durable `audit_outbox` for separate audit backends)
+  - Terminal states (`EXECUTED`, `CONFIRMED_REJECTED`, `CONFIRMED_NOT_SUBMITTED`, `OWNER_OVERRIDDEN_NOT_FILLED`) are protected by conditional compare-and-swap (`rowcount == 1`) so stale recovery results can never overwrite them
 - The original `idempotency_key` remains permanently blocked (`exists(key) == True`). Any replacement order requires a new `order_id`, new `idempotency_key`, and a fresh signed owner approval.
 
 ## 4. Eventual-Consistency & Live Enablement Checklist

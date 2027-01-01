@@ -229,6 +229,7 @@ def test_unresolved_unknown_orders_resolved_by_broker_lookup(
         confirm_not_filled=True,
         note="Verified absent in broker portal",
         evidence_ref="portal:ticket-101",
+        evidence_payload='{"ticket":"101","status":"no_order_found"}',
     )
     assert store.exists("ghost_k2") is True
     assert store.list_unresolved() == []

@@ -146,16 +146,22 @@ def test_f5_unknown_execution_never_auto_released_and_requires_owner_auth(tmp_pa
     )
     with pytest.raises(PermissionError):
         cp.order_gate.owner_resolve_unknown(
-            agent_actor, "k_unk", confirm_not_filled=True, note="nope", evidence_ref="ticket:bad"
+            agent_actor,
+            "k_unk",
+            confirm_not_filled=True,
+            note="nope",
+            evidence_ref="ticket:bad",
+            evidence_payload='{"ticket":"bad"}',
         )
 
-    # Authenticated Owner can explicitly override with evidence_ref (distinct from broker truth; row retained!)
+    # Authenticated Owner can explicitly override with evidence_ref + evidence_payload (distinct from broker truth; row retained!)
     cp.order_gate.owner_resolve_unknown(
         cp.owner_handle.actor,
         "k_unk",
         confirm_not_filled=True,
         note="Confirmed absent in broker portal",
         evidence_ref="portal:INC-6C",
+        evidence_payload='{"ticket":"INC-6C","orders":[]}',
     )
     assert cp.idempotency.list_unresolved() == []
     assert cp.idempotency.exists("k_unk") is True

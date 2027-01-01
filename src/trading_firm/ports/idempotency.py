@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class IdempotencyStorePort(Protocol):
@@ -30,7 +30,24 @@ class IdempotencyStorePort(Protocol):
         resolved_by: str,
         reason: str,
         at: datetime,
+        evidence_content: str = "",
     ) -> None: ...
+
+    def mark_owner_override_with_audit(
+        self,
+        key: str,
+        *,
+        evidence_ref: str,
+        evidence_hash: str,
+        evidence_content: str,
+        resolved_by: str,
+        reason: str,
+        at: datetime,
+        audit_log: Any,
+        audit_event: Any,
+    ) -> None: ...
+
+    def get_record(self, key: str) -> dict[str, str] | None: ...
 
     def release(self, key: str) -> None: ...
 

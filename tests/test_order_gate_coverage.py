@@ -241,11 +241,30 @@ def test_order_gate_remaining_branches(tmp_path: Path) -> None:
     idem.try_claim("i_ow", "o_ow", NOW)
     idem.mark_unknown("i_ow")
     with pytest.raises(ValueError, match="confirm_not_filled"):
-        gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=False, note="ok", evidence_ref="ref-1")
+        gate.owner_resolve_unknown(
+            owner_tok, "i_ow", confirm_not_filled=False, note="ok", evidence_ref="ref-1", evidence_payload='{"ok":true}'
+        )
     with pytest.raises(ValueError, match="evidence_ref"):
-        gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=True, note="ok", evidence_ref="")
+        gate.owner_resolve_unknown(
+            owner_tok, "i_ow", confirm_not_filled=True, note="ok", evidence_ref="", evidence_payload='{"ok":true}'
+        )
+    with pytest.raises(ValueError, match="evidence_hash"):
+        gate.owner_resolve_unknown(
+            owner_tok,
+            "i_ow",
+            confirm_not_filled=True,
+            note="Confirmed absent",
+            evidence_ref="ticket:ow-1",
+            evidence_payload='{"ticket":"ow-1","orders":[]}',
+            evidence_hash="0" * 64,
+        )
     ev_hash = gate.owner_resolve_unknown(
-        owner_tok, "i_ow", confirm_not_filled=True, note="Confirmed absent", evidence_ref="ticket:ow-1"
+        owner_tok,
+        "i_ow",
+        confirm_not_filled=True,
+        note="Confirmed absent",
+        evidence_ref="ticket:ow-1",
+        evidence_payload='{"ticket":"ow-1","orders":[]}',
     )
     assert len(ev_hash) == 64
     assert idem.list_unresolved() == []

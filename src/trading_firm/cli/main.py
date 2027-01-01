@@ -422,76 +422,87 @@ def import_actions(
         Path,
         typer.Option("--csv", help="Curated corporate-actions CSV"),
     ],
-    start: str = typer.Option(..., help="Covered start date YYYY-MM-DD"),
-    end: str = typer.Option(..., help="Covered end date YYYY-MM-DD"),
+    manifest_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--manifest",
+            help="Evidence coverage manifest JSON (source, retrieved_at, symbols, start_date, end_date, source_hash)",
+        ),
+    ] = None,
     root: RootOpt = None,
 ) -> None:
-    """Import corporate actions + coverage proof, rebuild adjusted_prices, and flag unexplained jumps."""
-    from datetime import date
-    from decimal import Decimal
-
-    from trading_firm.adapters.nse_corporate_actions import load_corporate_actions_csv
+    """Import corporate actions with manifest coverage proof, rebuild exact adjusted_prices, and gate jumps."""
+    from trading_firm.adapters.nse_corporate_actions import (
+        build_coverage_from_manifest,
+        load_corporate_actions_csv,
+        load_coverage_manifest,
+    )
     from trading_firm.domain.corporate_actions import (
-        ActionCoverageRecord,
-        RawBar,
+        CorporateActionDataError,
         adjust_prices_strict,
+        compute_actions_inputs_hash,
+        compute_raw_inputs_hash,
         detect_unexplained_jumps,
     )
 
-    firm = _load_firm(root)
-    actions, file_hash = load_corporate_actions_csv(csv_file, clock=firm.control_plane.clock)
-    s_date = date.fromisoformat(start)
-    e_date = date.fromisoformat(end)
-    syms = sorted(firm.data_store.get_known_symbols())
-    now = firm.control_plane.clock.now_utc()
-    count_by_sym: dict[str, int] = {}
-    for act in actions:
-        count_by_sym[act.symbol.upper()] = count_by_sym.get(act.symbol.upper(), 0) + 1
-    coverages = [
-        ActionCoverageRecord(
-            symbol=s.upper(),
-            start_date=s_date,
-            end_date=e_date,
-            row_count=count_by_sym.get(s.upper(), 0),
-            source=f"csv:{csv_file.name}",
-            retrieved_at=now,
-            content_hash=file_hash,
+    if manifest_file is None:
+        console.print(
+            "[red bold]Refusing import-actions without --manifest:[/red bold] "
+            "self-declared --start/--end coverage is forbidden (F2). Provide a JSON manifest "
+            "with source, retrieved_at, symbols, start_date, end_date, and source_hash."
         )
-        for s in syms
-    ]
-    raw_df = firm.data_store.get_close_matrix()
-    raw_bars: list[RawBar] = []
-    if not raw_df.empty:
-        for dt_str in raw_df.index:
-            for sym in raw_df.columns:
-                val = raw_df.loc[dt_str, sym]
-                if val == val:  # skip NaN
-                    dec_p = Decimal(str(round(float(val), 4)))
-                    raw_bars.append(RawBar(date.fromisoformat(str(dt_str)), str(sym), dec_p, dec_p, dec_p, dec_p, 1))
-    adj_res = adjust_prices_strict(
-        raw_bars,
-        actions,
-        factor_tolerance_pct=firm.config.strategy.ca_factor_tolerance_pct,
-        include_dividends=False,
-    )
+        raise typer.Exit(code=1)
+
+    firm = _load_firm(root)
+    try:
+        manifest = load_coverage_manifest(manifest_file)
+        actions, file_hash = load_corporate_actions_csv(csv_file, clock=firm.control_plane.clock)
+        coverages = build_coverage_from_manifest(manifest, actions, csv_hash=file_hash)
+        raw_bars = firm.data_store.get_raw_ohlcv_bars()
+        raw_hash = compute_raw_inputs_hash(raw_bars)
+        act_hash = compute_actions_inputs_hash(actions)
+        adj_res = adjust_prices_strict(
+            raw_bars,
+            actions,
+            factor_tolerance_pct=firm.config.strategy.ca_factor_tolerance_pct,
+            include_dividends=False,
+        )
+    except (ValueError, CorporateActionDataError) as exc:
+        console.print(f"[red bold]Corporate-action import FAILED:[/red bold] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    now = firm.control_plane.clock.now_utc()
     firm.data_store.save_corporate_actions(
         actions,
         coverages,
         file_hash=file_hash,
-        source_name=f"csv:{csv_file.name}",
+        source_name=manifest.source,
         adjustment_method=adj_res.adjustment_method,
         updated_at=now,
     )
-    firm.data_store.save_adjusted_bars(adj_res.adjusted_bars)
+    firm.data_store.save_adjusted_bars(
+        adj_res.adjusted_bars,
+        raw_input_hash=raw_hash,
+        actions_input_hash=act_hash,
+        adjustment_method=adj_res.adjustment_method,
+        updated_at=now,
+    )
     jumps, lookup_syms = detect_unexplained_jumps(
         adj_res.adjusted_bars, record_date_only_symbols=adj_res.record_date_only_symbols
     )
     console.print(
         f"[green bold]Imported {len(actions)} action(s), covered {len(coverages)} symbol(s)[/green bold]\n"
         f"Method: {adj_res.adjustment_method} | Hash: {file_hash[:16]}\n"
+        f"Raw input hash: {raw_hash[:16]} | Actions hash: {act_hash[:16]}\n"
         f"Excluded symbols: {adj_res.excluded_symbols or 'none'}\n"
         f"Unexplained jumps flagged: {len(jumps)} | Per-symbol lookup needed: {list(lookup_syms) or 'none'}"
     )
+    if jumps:
+        console.print(
+            "[red bold]Unresolved unexplained jumps detected[/red bold] — "
+            "backtesting will refuse until actions are fixed or signed waivers are recorded."
+        )
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

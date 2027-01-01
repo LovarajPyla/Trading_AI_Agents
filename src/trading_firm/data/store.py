@@ -19,6 +19,12 @@ from trading_firm.domain.corporate_actions import (
     AdjustedBar,
     CorporateActionRecord,
     CorporateActionType,
+    JumpWaiver,
+    PriceAdjustmentResult,
+    RawBar,
+    adjust_prices_strict,
+    compute_actions_inputs_hash,
+    compute_raw_inputs_hash,
 )
 from trading_firm.domain.holdout import HoldoutGuard
 from trading_firm.domain.market_data import (
@@ -189,7 +195,39 @@ class MarketDataStore:
                 )
                 """
             )
-            # Lightweight forward-column checks for pre-Slice-6 local SQLite files
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS adjusted_prices_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    raw_input_hash TEXT NOT NULL,
+                    actions_input_hash TEXT NOT NULL,
+                    adjustment_method TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jump_waivers (
+                    symbol TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    approved_by TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    waived_at TEXT NOT NULL,
+                    PRIMARY KEY (symbol, trade_date)
+                )
+                """
+            )
+            # Lightweight forward-column checks for pre-Slice-6/6b local SQLite files
+            px_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(prices)").fetchall()
+            }
+            for col in ("isin", "open_txt", "high_txt", "low_txt", "close_txt"):
+                if col not in px_cols:
+                    conn.execute(
+                        f"ALTER TABLE prices ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+                    )
             dp_cols = {
                 str(r["name"]) for r in conn.execute("PRAGMA table_info(dataset_provenance)").fetchall()
             }
@@ -271,23 +309,36 @@ class MarketDataStore:
         *,
         benchmark: pd.Series | None = None,
         membership_intervals: Sequence[ConstituentInterval] | None = None,
+        factor_tolerance_pct: Decimal = Decimal("15.0"),
     ) -> None:
-        """Persist raw OHLCV bars and their DataProvenance metadata (raw table never overwritten by adjustments)."""
+        """Persist raw OHLCV bars (exact Decimal TEXT + ISIN) and DataProvenance.
+
+        If corporate actions have already been imported, ``adjusted_prices`` is
+        immediately recomputed as a derived view so raw and adjusted max dates
+        never diverge (F3).
+        """
         with self._lock, self._connect() as conn:
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO prices (date, symbol, open, high, low, close, volume)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO prices (
+                    date, symbol, open, high, low, close, volume,
+                    isin, open_txt, high_txt, low_txt, close_txt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
                         b.trade_date.isoformat(),
-                        b.symbol,
+                        b.symbol.upper(),
                         float(b.open),
                         float(b.high),
                         float(b.low),
                         float(b.close),
                         b.volume,
+                        b.isin.upper(),
+                        str(b.open),
+                        str(b.high),
+                        str(b.low),
+                        str(b.close),
                     )
                     for b in bars
                 ],
@@ -309,8 +360,94 @@ class MarketDataStore:
                     [(str(idx), float(val)) for idx, val in benchmark.items()],
                 )
         self.set_provenance(provenance)
+        if self.get_corporate_actions_meta() is not None:
+            self.recompute_adjusted_prices(
+                factor_tolerance_pct=factor_tolerance_pct,
+                updated_at=provenance.retrieved_at,
+            )
 
-    def save_adjusted_bars(self, adjusted_bars: Sequence[AdjustedBar]) -> None:
+    def get_raw_ohlcv_bars(self, *, holdout_guard: HoldoutGuard | None = None) -> list[RawBar]:
+        """Read raw OHLCV bars as exact Decimal values with real volume and ISIN (F4)."""
+        with self._connect() as conn:
+            if holdout_guard is not None:
+                cutoff = holdout_guard.in_sample_cutoff_iso()
+                rows = conn.execute(
+                    """
+                    SELECT date, symbol, isin, open, high, low, close,
+                           open_txt, high_txt, low_txt, close_txt, volume
+                    FROM prices WHERE date < ? ORDER BY date, symbol
+                    """,
+                    (cutoff,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT date, symbol, isin, open, high, low, close,
+                           open_txt, high_txt, low_txt, close_txt, volume
+                    FROM prices ORDER BY date, symbol
+                    """
+                ).fetchall()
+        bars: list[RawBar] = []
+        for r in rows:
+            o_txt = str(r["open_txt"] or "").strip() or str(r["open"])
+            h_txt = str(r["high_txt"] or "").strip() or str(r["high"])
+            l_txt = str(r["low_txt"] or "").strip() or str(r["low"])
+            c_txt = str(r["close_txt"] or "").strip() or str(r["close"])
+            bars.append(
+                RawBar(
+                    trade_date=date.fromisoformat(str(r["date"])),
+                    symbol=str(r["symbol"]).upper(),
+                    open=Decimal(o_txt),
+                    high=Decimal(h_txt),
+                    low=Decimal(l_txt),
+                    close=Decimal(c_txt),
+                    volume=int(r["volume"]),
+                    isin=str(r["isin"] or "").upper(),
+                )
+            )
+        if holdout_guard is not None:
+            holdout_guard.assert_in_sample_dates([b.trade_date.isoformat() for b in bars])
+        return bars
+
+    def get_adjusted_bars(self, *, holdout_guard: HoldoutGuard | None = None) -> list[AdjustedBar]:
+        """Read derived adjusted_prices rows as exact Decimal AdjustedBar objects."""
+        with self._connect() as conn:
+            if holdout_guard is not None:
+                cutoff = holdout_guard.in_sample_cutoff_iso()
+                rows = conn.execute(
+                    "SELECT * FROM adjusted_prices WHERE date < ? ORDER BY date, symbol",
+                    (cutoff,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM adjusted_prices ORDER BY date, symbol").fetchall()
+        bars = [
+            AdjustedBar(
+                trade_date=date.fromisoformat(str(r["date"])),
+                symbol=str(r["symbol"]),
+                canonical_id=str(r["canonical_id"]),
+                open=Decimal(str(r["open"])),
+                high=Decimal(str(r["high"])),
+                low=Decimal(str(r["low"])),
+                close=Decimal(str(r["close"])),
+                volume=int(r["volume"]),
+                adjustment_factor=Decimal(str(r["adjustment_factor"])),
+                isin=str(r["isin"] or ""),
+            )
+            for r in rows
+        ]
+        if holdout_guard is not None:
+            holdout_guard.assert_in_sample_dates([b.trade_date.isoformat() for b in bars])
+        return bars
+
+    def save_adjusted_bars(
+        self,
+        adjusted_bars: Sequence[AdjustedBar],
+        *,
+        raw_input_hash: str = "",
+        actions_input_hash: str = "",
+        adjustment_method: str = "",
+        updated_at: datetime | None = None,
+    ) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM adjusted_prices")
             conn.executemany(
@@ -335,6 +472,120 @@ class MarketDataStore:
                     for b in adjusted_bars
                 ],
             )
+            if raw_input_hash or actions_input_hash:
+                ts = updated_at.isoformat() if updated_at is not None else ""
+                conn.execute(
+                    """
+                    INSERT INTO adjusted_prices_meta (
+                        id, raw_input_hash, actions_input_hash, adjustment_method, updated_at
+                    ) VALUES (1, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        raw_input_hash = excluded.raw_input_hash,
+                        actions_input_hash = excluded.actions_input_hash,
+                        adjustment_method = excluded.adjustment_method,
+                        updated_at = excluded.updated_at
+                    """,
+                    (raw_input_hash, actions_input_hash, adjustment_method, ts),
+                )
+
+    def get_adjusted_prices_meta(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM adjusted_prices_meta WHERE id = 1").fetchone()
+        return dict(row) if row is not None else None
+
+    def recompute_adjusted_prices(
+        self,
+        *,
+        factor_tolerance_pct: Decimal = Decimal("15.0"),
+        include_dividends: bool = False,
+        updated_at: datetime | None = None,
+    ) -> PriceAdjustmentResult:
+        """Recompute derived ``adjusted_prices`` from exact raw bars + stored actions (F3)."""
+        raw_bars = self.get_raw_ohlcv_bars()
+        actions = self.get_corporate_actions()
+        raw_hash = compute_raw_inputs_hash(raw_bars)
+        act_hash = compute_actions_inputs_hash(actions)
+        adj_res = adjust_prices_strict(
+            raw_bars,
+            actions,
+            factor_tolerance_pct=factor_tolerance_pct,
+            include_dividends=include_dividends,
+        )
+        self.save_adjusted_bars(
+            adj_res.adjusted_bars,
+            raw_input_hash=raw_hash,
+            actions_input_hash=act_hash,
+            adjustment_method=adj_res.adjustment_method,
+            updated_at=updated_at,
+        )
+        return adj_res
+
+    def save_jump_waiver(
+        self,
+        *,
+        symbol: str,
+        trade_date: date,
+        reason: str,
+        approved_by: str,
+        signature: str,
+        waived_at: datetime,
+    ) -> JumpWaiver:
+        """Persist a signed, audited waiver for a reviewed price jump (F2)."""
+        if not approved_by.strip() or not signature.strip() or not reason.strip():
+            raise ValueError("Jump waiver requires non-empty reason, approved_by, and signature")
+        waiver = JumpWaiver(
+            symbol=symbol.upper(),
+            trade_date=trade_date,
+            reason=reason.strip(),
+            approved_by=approved_by.strip(),
+            signature=signature.strip(),
+            waived_at=waived_at,
+        )
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO jump_waivers (
+                    symbol, trade_date, reason, approved_by, signature, waived_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    waiver.symbol,
+                    waiver.trade_date.isoformat(),
+                    waiver.reason,
+                    waiver.approved_by,
+                    waiver.signature,
+                    waiver.waived_at.isoformat(),
+                ),
+            )
+        return waiver
+
+    def get_jump_waivers(self) -> list[JumpWaiver]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM jump_waivers ORDER BY symbol, trade_date").fetchall()
+        return [
+            JumpWaiver(
+                symbol=str(r["symbol"]).upper(),
+                trade_date=date.fromisoformat(str(r["trade_date"])),
+                reason=str(r["reason"]),
+                approved_by=str(r["approved_by"]),
+                signature=str(r["signature"]),
+                waived_at=datetime.fromisoformat(str(r["waived_at"])),
+            )
+            for r in rows
+        ]
+
+    def get_members_in_range(self, start_date: date, end_date: date) -> list[str]:
+        """Return symbols with membership intervals overlapping ``[start_date, end_date]`` (F5)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT symbol FROM index_membership
+                WHERE start_date <= ? AND end_date >= ?
+                ORDER BY symbol
+                """,
+                (end_date.isoformat(), start_date.isoformat()),
+            ).fetchall()
+        return [str(r["symbol"]).upper() for r in rows]
 
     def get_adjusted_close_matrix(self, *, holdout_guard: HoldoutGuard | None = None) -> pd.DataFrame:
         with self._connect() as conn:

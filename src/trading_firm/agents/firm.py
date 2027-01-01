@@ -38,7 +38,12 @@ from trading_firm.domain.calendar import (
 )
 from trading_firm.domain.corporate_actions import (
     CorporateActionCoverageError,
+    CorporateActionDataError,
     assert_action_coverage,
+    compute_actions_inputs_hash,
+    compute_raw_inputs_hash,
+    detect_unexplained_jumps,
+    jump_waiver_signing_bytes,
 )
 from trading_firm.domain.holdout import (
     HoldoutAlreadyUsedError,
@@ -464,12 +469,72 @@ class TradingFirm:
         assert_survivorship_within_limit(
             surv, max_missing_pct=self.config.strategy.max_survivorship_missing_pct
         )
-        active_syms = sorted({str(c) for c in raw_df.columns})
-        assert_action_coverage(active_syms, start_d, end_d, self.data_store.get_action_coverage())
-        if self.data_store.get_adjusted_close_matrix().empty:
+        # F5: require corporate-action coverage strictly for PIT index members over [start_d, end_d].
+        member_syms = self.data_store.get_members_in_range(start_d, end_d)
+        assert_action_coverage(member_syms, start_d, end_d, self.data_store.get_action_coverage())
+
+        # F3: adjusted_prices must be non-empty, match raw last date, and match both input hashes.
+        adj_bars = self.data_store.get_adjusted_bars()
+        if not adj_bars:
             raise CorporateActionCoverageError(
                 "Adjusted prices table is empty. Run `trading-firm data import-actions` before backtesting."
             )
+        adj_last = max(b.trade_date for b in adj_bars)
+        if adj_last != end_d:
+            raise CorporateActionCoverageError(
+                f"Adjusted prices are stale: adjusted last date {adj_last.isoformat()} != "
+                f"raw last date {end_d.isoformat()}. Recompute adjusted_prices before {context}."
+            )
+        adj_meta = self.data_store.get_adjusted_prices_meta()
+        if adj_meta is not None:
+            raw_bars = self.data_store.get_raw_ohlcv_bars()
+            actions = self.data_store.get_corporate_actions()
+            expected_raw_hash = compute_raw_inputs_hash(raw_bars)
+            expected_act_hash = compute_actions_inputs_hash(actions)
+            if (
+                str(adj_meta.get("raw_input_hash") or "") != expected_raw_hash
+                or str(adj_meta.get("actions_input_hash") or "") != expected_act_hash
+            ):
+                raise CorporateActionCoverageError(
+                    "Adjusted prices input hash mismatch (stale derived view relative to raw bars or actions)."
+                )
+
+        # F2: recompute unexplained jumps on adjusted bars for index members and require signed waiver.
+        member_set = set(member_syms)
+        member_adj = [b for b in adj_bars if b.symbol.upper() in member_set]
+        jumps, _ = detect_unexplained_jumps(member_adj)
+        if jumps:
+            waivers_by_key: dict[tuple[str, date], bool] = {}
+            for w in self.data_store.get_jump_waivers():
+                sig_ok = self._owner_handle.approval_verifier.verify_payload(
+                    jump_waiver_signing_bytes(w), w.signature
+                )
+                if sig_ok:
+                    waivers_by_key[(w.symbol.upper(), w.trade_date)] = True
+                    self.audit_log.append(
+                        DomainEvent(
+                            event_type="jump_waiver_applied",
+                            actor_id=w.approved_by,
+                            actor_role=ActorRole.OWNER,
+                            payload={
+                                "symbol": w.symbol,
+                                "trade_date": w.trade_date.isoformat(),
+                                "reason": w.reason,
+                            },
+                            severity="WARNING",
+                        )
+                    )
+            unresolved = [
+                f"{j.symbol} {j.trade_date.isoformat()} ({j.change_pct}%)"
+                for j in jumps
+                if not waivers_by_key.get((j.symbol.upper(), j.trade_date), False)
+            ]
+            if unresolved:
+                raise CorporateActionDataError(
+                    "Refusing "
+                    f"{context}: unresolved unexplained jump(s) on adjusted prices without signed owner waiver: "
+                    + ", ".join(unresolved)
+                )
 
     def _signal_close_matrix(self, *, holdout_guard: HoldoutGuard | None = None) -> Any:
         adj = self.data_store.get_adjusted_close_matrix(holdout_guard=holdout_guard)
@@ -736,6 +801,7 @@ class TradingFirm:
                 MembershipCoverageError,
                 SurvivorshipLimitExceededError,
                 CorporateActionCoverageError,
+                CorporateActionDataError,
             ) as exc:
                 is_syn = isinstance(exc, SyntheticDataRefusedError)
                 blocked_status = "BLOCKED_SYNTHETIC_DATA" if is_syn else "BLOCKED_DATA_CORRECTNESS"

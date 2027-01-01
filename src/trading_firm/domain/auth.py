@@ -259,6 +259,10 @@ class ApprovalVerifier:
         self.expected_mode = expected_mode
         self.expected_account = expected_account
 
+    def verify_payload(self, message: bytes, signature_hex: str) -> bool:
+        """Verify an owner Ed25519 signature over canonical bytes (e.g. jump waivers)."""
+        return self._verifier.verify(message, signature_hex)
+
     def verify(self, approved: ApprovedOrder, now: datetime) -> tuple[bool, str]:
         actual_digest = compute_order_digest(approved.order)
         if not hmac.compare_digest(approved.order_digest, actual_digest):

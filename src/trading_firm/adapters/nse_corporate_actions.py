@@ -17,6 +17,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -279,6 +280,79 @@ def load_corporate_actions_csv(path: Path, *, clock: ClockPort) -> tuple[list[Co
             )
         )
     return actions, digest
+
+
+@dataclass(frozen=True)
+class CoverageManifest:
+    """Evidence manifest attesting corporate-action query coverage for a CSV snapshot (F2)."""
+
+    source: str
+    retrieved_at: datetime
+    symbols: tuple[str, ...]
+    start_date: date
+    end_date: date
+    source_hash: str
+
+
+def load_coverage_manifest(path: Path) -> CoverageManifest:
+    """Load and validate a corporate-action coverage manifest JSON file (never self-declared)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Coverage manifest {path.name} must be a JSON object")
+    source = str(raw.get("source") or "").strip()
+    retrieved_raw = str(raw.get("retrieved_at") or "").strip()
+    source_hash = str(raw.get("source_hash") or "").strip()
+    symbols_raw = raw.get("symbols")
+    start_raw = str(raw.get("start_date") or "").strip()
+    end_raw = str(raw.get("end_date") or "").strip()
+    if not source:
+        raise ValueError(f"Coverage manifest {path.name} missing required 'source'")
+    if not retrieved_raw:
+        raise ValueError(f"Coverage manifest {path.name} missing required 'retrieved_at'")
+    if not source_hash:
+        raise ValueError(f"Coverage manifest {path.name} missing required 'source_hash'")
+    if not isinstance(symbols_raw, list) or not symbols_raw:
+        raise ValueError(f"Coverage manifest {path.name} requires a non-empty 'symbols' list")
+    symbols = tuple(sorted({str(s).strip().upper() for s in symbols_raw if str(s).strip()}))
+    if not symbols:
+        raise ValueError(f"Coverage manifest {path.name} contains no valid symbol entries")
+    start_d = date.fromisoformat(start_raw)
+    end_d = date.fromisoformat(end_raw)
+    if start_d > end_d:
+        raise ValueError(f"Coverage manifest {path.name} has start_date > end_date")
+    return CoverageManifest(
+        source=source,
+        retrieved_at=datetime.fromisoformat(retrieved_raw),
+        symbols=symbols,
+        start_date=start_d,
+        end_date=end_d,
+        source_hash=source_hash,
+    )
+
+
+def build_coverage_from_manifest(
+    manifest: CoverageManifest,
+    actions: Sequence[CorporateActionRecord],
+    *,
+    csv_hash: str,
+) -> list[ActionCoverageRecord]:
+    """Emit ActionCoverageRecord entries strictly for symbols attested by ``manifest``."""
+    counts: dict[str, int] = {}
+    for act in actions:
+        counts[act.symbol.upper()] = counts.get(act.symbol.upper(), 0) + 1
+    combined_hash = hashlib.sha256(f"{manifest.source_hash}:{csv_hash}".encode()).hexdigest()
+    return [
+        ActionCoverageRecord(
+            symbol=sym,
+            start_date=manifest.start_date,
+            end_date=manifest.end_date,
+            row_count=counts.get(sym, 0),
+            source=manifest.source,
+            retrieved_at=manifest.retrieved_at,
+            content_hash=combined_hash,
+        )
+        for sym in manifest.symbols
+    ]
 
 
 class NseCorporateActionsAdapter:

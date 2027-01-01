@@ -410,24 +410,30 @@ def test_property_split_adjustment_preserves_pre_ex_returns_and_is_invertible(
 def test_corporate_actions_and_membership_100_branch_edges_and_e2e(tmp_path: Path) -> None:
     from trading_firm.domain.corporate_actions import (
         TOTAL_RETURN_METHOD,
-        _q6,
+        build_identity_resolver,
         resolve_canonical_isin,
         resolve_canonical_symbol,
     )
 
-    assert _q6(Decimal("1.2345678")) == Decimal("1.234568")
-
     # Cycle-safe symbol/ISIN resolution + empty ISIN + same-symbol ISIN change
-    from trading_firm.domain.corporate_actions import _compute_price_multiplier, build_identity_resolver
-
-    sm, im = build_identity_resolver([SecurityIdentityLink("SAME", "SAME", date(2025, 1, 1), old_isin="INE1", new_isin="INE2")])
-    assert sm == {} and im == {"INE1": "INE2"}
-    assert _compute_price_multiplier(CorporateActionRecord("A", CorporateActionType.SYMBOL_CHANGE), None) == (
-        Decimal("1"), Decimal("1"), ""
+    sm, im = build_identity_resolver(
+        [SecurityIdentityLink("SAME", "SAME", date(2025, 1, 1), old_isin="INE1", new_isin="INE2")]
     )
+    assert sm == {} and im == {"INE1": "INE2"}
     assert resolve_canonical_symbol("A", {"A": "B", "B": "A"}) == "B"
     assert resolve_canonical_isin("", {"INE1": "INE2"}) == ""
     assert resolve_canonical_isin("INE1", {"INE1": "INE2", "INE2": "INE1"}) == "INE2"
+
+    # Public-interface rounding check: 3:1 split produces 6dp adjustment_factor (0.333333)
+    tri_bars = [
+        RawBar(date(2026, 1, 2), "TRI", Decimal("300"), Decimal("300"), Decimal("300"), Decimal("300"), 100, "INETRI"),
+        RawBar(date(2026, 1, 5), "TRI", Decimal("100"), Decimal("100"), Decimal("100"), Decimal("100"), 300, "INETRI"),
+    ]
+    tri_res = adjust_prices_strict(
+        tri_bars,
+        [CorporateActionRecord("TRI", CorporateActionType.SPLIT, ex_date=date(2026, 1, 5), isin="INETRI", ratio_num=Decimal("3"), ratio_den=Decimal("1"))],
+    )
+    assert tri_res.adjusted_bars[0].adjustment_factor == Decimal("0.333333")
 
     # Coverage edge cases: non-overlapping range, start gap, internal gap, extending end
     cov = [
@@ -609,4 +615,166 @@ def test_corporate_actions_and_membership_100_branch_edges_and_e2e(tmp_path: Pat
     assert rep.survivorship_missing_pct == "0.00"
     assert rep.data_adjustment_method == DIVIDENDS_EXCLUDED_METHOD
     assert rep.close_methodology_notes == ["2026-08-03 CAS phase-1 break"]
+
+
+def test_f6_recorded_fixtures_corporate_actions_and_constituents(tmp_path: Path) -> None:
+    """F6: Recorded-format fixture tests raising both data adapters to >= 95% coverage."""
+    from trading_firm.adapters.nse_corporate_actions import (
+        build_coverage_from_manifest,
+        load_coverage_manifest,
+    )
+
+    # 1. Real-format NSE JSON rows: ambiguous subjects, record-date-only, missing ISIN, non-EQ, errors
+    raw_rows = [
+        {"symbol": "", "series": "EQ", "subject": "Bonus 1:1"},
+        {"symbol": "BONDCO", "series": "N1", "subject": "Interest Payment"},
+        {"symbol": "SPLITBAD", "series": "EQ", "isin": "", "subject": "Face Value Split details awaited", "exDate": "-", "recDate": "15-May-2026"},
+        {"symbol": "SPLITZERO", "series": "EQ", "isin": "INE1", "subject": "Split From Rs 10/- To Rs 0/-", "exDate": "15-May-2026"},
+        {"symbol": "BONUSBAD", "series": "EQ", "isin": "INE2", "subject": "Bonus issue announced", "exDate": "bad-date"},
+        {"symbol": "BONUSZERO", "series": "EQ", "isin": "INE3", "subject": "Bonus 0:1", "exDate": "15-May-2026"},
+        {"symbol": "RIGHTSOK", "series": "EQ", "isin": "INE4", "subject": "Rights 1:4 @ Rs. 80", "exDate": "15-May-2026", "recDate": "15-May-2026"},
+        {"symbol": "RIGHTSBAD", "series": "EQ", "isin": "INE5", "subject": "Rights issue TBD", "exDate": "16-May-2026"},
+        {"symbol": "DEMERGE", "series": "EQ", "isin": "INE6", "subject": "Demerger / Scheme of Arrangement", "exDate": "17-May-2026"},
+        {"symbol": "DIVCO", "series": "EQ", "isin": "INE7", "subject": "Interim Dividend - Rs 12.50 Per Share", "exDate": "18-May-2026"},
+        {"symbol": "AGMCO", "series": "EQ", "isin": "INE8", "subject": "Annual General Meeting", "exDate": "19-May-2026"},
+    ]
+    acts, rev = parse_nse_ca_json_rows(raw_rows, source="fixture", retrieved_at=T0, content_hash="hfix")
+    types = {a.symbol: a.action_type for a in acts}
+    assert types["RIGHTSOK"] == CorporateActionType.RIGHTS
+    assert types["RIGHTSBAD"] == CorporateActionType.RIGHTS
+    assert types["DEMERGE"] == CorporateActionType.DEMERGER
+    assert types["DIVCO"] == CorporateActionType.DIVIDEND
+    assert "AGMCO" not in types and "BONDCO" not in types
+    assert any("unparseable split" in r for r in rev)
+    assert any("non-positive split" in r for r in rev)
+    assert any("unparseable bonus" in r for r in rev)
+    assert any("non-positive bonus" in r for r in rev)
+    assert any("rights missing ratio/price" in r for r in rev)
+    assert any("demerger/scheme" in r for r in rev)
+    assert acts[0].ex_date == date(2026, 5, 15) and acts[0].subscription_price == Decimal("80")
+    assert next(a for a in acts if a.symbol == "RIGHTSBAD").ratio_num is None
+
+    # Record-date-only split directly via parse_nse_ca_subject
+    rd_rec, rd_note = parse_nse_ca_subject(
+        symbol="RDCO", isin="", subject="Face Value Split From Rs 10/- To Rs 2/-",
+        ex_date=None, record_date=date(2026, 6, 1),
+        source="fixture", retrieved_at=T0, content_hash="hfix",
+    )
+    assert rd_rec is not None and rd_rec.ex_date is None and rd_rec.record_date == date(2026, 6, 1) and rd_note is None
+
+    # Symbol change ignores identical old/new or bad date rows
+    sc_links = parse_symbolchange_csv(
+        "NAME OF THE COMPANY,OLD SYMBOL,NEW SYMBOL,EFFECTIVE DATE\n"
+        "Same,AAA,AAA,10-MAY-2025\n"
+        "BadDate,BBB,CCC,invalid\n"
+        "Ok,OLD1,NEW1,10-MAY-2025\n"
+    )
+    assert len(sc_links) == 1 and sc_links[0].old_symbol == "OLD1"
+
+    # Actions CSV skips blank symbol rows
+    ca_csv = tmp_path / "ca_blank.csv"
+    ca_csv.write_text(
+        "symbol,isin,action_type,ex_date,record_date,ratio_num,ratio_den,subscription_price,cash_amount,new_symbol,new_isin,note\n"
+        ",,,,,,,,,,,\n"
+        "TCS,INE467B,DIVIDEND,2026-06-01,2026-06-01,,,,10,,,div\n",
+        encoding="utf-8",
+    )
+    c_acts, c_hash = load_corporate_actions_csv(ca_csv, clock=FixedClock(T0))
+    assert len(c_acts) == 1 and c_acts[0].symbol == "TCS"
+
+    # 2. Coverage manifest validation errors & happy path
+    bad_man = tmp_path / "bad.json"
+    bad_man.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        load_coverage_manifest(bad_man)
+    for patch, msg in [
+        ({"retrieved_at": "2026-12-31T10:00:00+00:00", "source_hash": "h", "symbols": ["A"], "start_date": "2026-01-01", "end_date": "2026-01-02"}, "source"),
+        ({"source": "s", "source_hash": "h", "symbols": ["A"], "start_date": "2026-01-01", "end_date": "2026-01-02"}, "retrieved_at"),
+        ({"source": "s", "retrieved_at": "2026-12-31T10:00:00+00:00", "symbols": ["A"], "start_date": "2026-01-01", "end_date": "2026-01-02"}, "source_hash"),
+        ({"source": "s", "retrieved_at": "2026-12-31T10:00:00+00:00", "source_hash": "h", "symbols": [], "start_date": "2026-01-01", "end_date": "2026-01-02"}, "non-empty"),
+        ({"source": "s", "retrieved_at": "2026-12-31T10:00:00+00:00", "source_hash": "h", "symbols": ["  "], "start_date": "2026-01-01", "end_date": "2026-01-02"}, "valid symbol"),
+        ({"source": "s", "retrieved_at": "2026-12-31T10:00:00+00:00", "source_hash": "h", "symbols": ["A"], "start_date": "2026-02-01", "end_date": "2026-01-02"}, "start_date > end_date"),
+    ]:
+        import json as _json
+
+        bad_man.write_text(_json.dumps(patch), encoding="utf-8")
+        with pytest.raises(ValueError, match=msg):
+            load_coverage_manifest(bad_man)
+
+    import json as _json
+
+    good_man = tmp_path / "good.json"
+    good_man.write_text(
+        _json.dumps(
+            {
+                "source": "nse_api",
+                "retrieved_at": "2026-12-31T10:00:00+00:00",
+                "source_hash": "sh1",
+                "symbols": ["TCS", "INFY"],
+                "start_date": "2026-01-01",
+                "end_date": "2026-12-31",
+            }
+        ),
+        encoding="utf-8",
+    )
+    man = load_coverage_manifest(good_man)
+    covs = build_coverage_from_manifest(man, c_acts, csv_hash=c_hash)
+    assert len(covs) == 2 and {c.symbol: c.row_count for c in covs} == {"INFY": 0, "TCS": 1}
+
+    # 3. Adapter throttling (sleeps when < min_interval; skips sleep once elapsed >= min_interval) + HTTP 500 error branch
+    slept: list[float] = []
+    clk_ad = FixedClock(T0)
+    ad_ok = NseCorporateActionsAdapter(
+        clock=clk_ad,
+        min_interval_seconds=2.0,
+        sleep_fn=slept.append,
+        http_get_fn=lambda u, h, t: httpx.Response(200, json=[]),
+    )
+    ad_ok.fetch_for_symbols(symbols=["A", "B"], start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
+    assert slept == [2.0]
+    clk_ad.advance(seconds=5)
+    ad_ok.fetch_for_symbols(symbols=["C"], start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
+    assert slept == [2.0]
+
+    ad_err = NseCorporateActionsAdapter(
+        clock=FixedClock(T0),
+        min_interval_seconds=0.0,
+        http_get_fn=lambda u, h, t: httpx.Response(503, text="unavailable"),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        ad_err.fetch_for_symbols(symbols=["TCS"], start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
+
+    # 4. nifty_constituents edge branches: blank row, missing PDF hash, empty CSV, bad delisted dates
+    mem_blank = tmp_path / "mem_blank.csv"
+    mem_blank.write_text(
+        "symbol,start_date,end_date,sector,isin,source_pdf_hash,reviewed_by\n"
+        ",,,,,, \n"
+        "TCS,2026-01-01,2026-12-31,IT,INE467B,pdf123,owner\n",
+        encoding="utf-8",
+    )
+    ivs, _ = load_verified_membership_csv(mem_blank, require_pdf_hash=True)
+    assert len(ivs) == 1
+
+    mem_nopdf = tmp_path / "mem_nopdf.csv"
+    mem_nopdf.write_text(
+        "symbol,start_date,end_date,sector,isin,source_pdf_hash,reviewed_by\n"
+        "TCS,2026-01-01,2026-12-31,IT,INE467B,,owner\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="source_pdf_hash"):
+        load_verified_membership_csv(mem_nopdf, require_pdf_hash=True)
+
+    mem_empty = tmp_path / "mem_empty.csv"
+    mem_empty.write_text("symbol,start_date,end_date,sector,isin,source_pdf_hash,reviewed_by\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no constituent intervals"):
+        load_verified_membership_csv(mem_empty, require_pdf_hash=False)
+
+    dl = parse_delisted_csv(
+        "Symbol,Company,Delisted Date,Type of Delisting\n"
+        ",NoSym,15-Apr-02,Voluntary\n"
+        "BADDT,Bad Date,not-a-date,Voluntary\n"
+        "GOODCO,Good,2024-03-15,Merger\n"
+    )
+    assert dl == {"GOODCO": date(2024, 3, 15)}
+
 

@@ -93,6 +93,7 @@ class OhlcvBar:
     low: Decimal
     close: Decimal
     volume: int
+    isin: str = ""
 
 
 @dataclass(frozen=True)
@@ -259,6 +260,7 @@ def compute_bars_hash(bars: Sequence[OhlcvBar]) -> str:
         [
             b.trade_date.isoformat(),
             b.symbol,
+            b.isin,
             str(b.open),
             str(b.high),
             str(b.low),

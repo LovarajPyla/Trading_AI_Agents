@@ -15,6 +15,8 @@ Safety rules enforced here (Slice 6):
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -134,6 +136,78 @@ class JumpFlag:
     curr_close: Decimal
     change_pct: Decimal
     reason: str
+
+
+@dataclass(frozen=True)
+class JumpWaiver:
+    """Signed, audited waiver allowing a specific reviewed price jump past the jump gate (F2)."""
+
+    symbol: str
+    trade_date: date
+    reason: str
+    approved_by: str
+    signature: str
+    waived_at: datetime
+
+
+def jump_waiver_signing_bytes(waiver: JumpWaiver) -> bytes:
+    """Canonical bytes signed by the owner Ed25519 key for a JumpWaiver."""
+    payload = {
+        "kind": "jump_waiver",
+        "symbol": waiver.symbol.upper(),
+        "trade_date": waiver.trade_date.isoformat(),
+        "reason": waiver.reason,
+        "approved_by": waiver.approved_by,
+        "waived_at": waiver.waived_at.isoformat(),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def compute_raw_inputs_hash(raw_bars: Sequence[RawBar]) -> str:
+    """Deterministic SHA-256 over exact Decimal raw bars including ISIN (F3)."""
+    payload = [
+        [
+            b.trade_date.isoformat(),
+            b.symbol.upper(),
+            b.isin.upper(),
+            str(b.open),
+            str(b.high),
+            str(b.low),
+            str(b.close),
+            b.volume,
+        ]
+        for b in sorted(raw_bars, key=lambda x: (x.trade_date, x.symbol.upper(), x.isin.upper()))
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def compute_actions_inputs_hash(actions: Sequence[CorporateActionRecord]) -> str:
+    """Deterministic SHA-256 over corporate action records (F3)."""
+    payload = [
+        [
+            a.symbol.upper(),
+            a.isin.upper(),
+            a.action_type.value,
+            a.ex_date.isoformat() if a.ex_date else "",
+            a.record_date.isoformat() if a.record_date else "",
+            str(a.ratio_num) if a.ratio_num is not None else "",
+            str(a.ratio_den) if a.ratio_den is not None else "",
+            str(a.subscription_price) if a.subscription_price is not None else "",
+            str(a.cash_amount),
+            (a.new_symbol or "").upper(),
+            (a.new_isin or "").upper(),
+        ]
+        for a in sorted(
+            actions,
+            key=lambda x: (
+                x.symbol.upper(),
+                x.ex_date.isoformat() if x.ex_date else "",
+                x.action_type.value,
+                x.isin.upper(),
+            ),
+        )
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -295,11 +369,9 @@ def _compute_price_multiplier(
             return None, _ONE, f"{act.action_type.value} has unknown factor (refusing to guess)"
         return act.ratio_den / act.ratio_num, act.ratio_num / act.ratio_den, ""
 
-    if act.action_type == CorporateActionType.DIVIDEND:
-        if act.cash_amount > _ZERO and prev_close is not None and prev_close > act.cash_amount:
-            return (prev_close - act.cash_amount) / prev_close, _ONE, ""
-        return _ONE, _ONE, ""
-
+    # Exhaustive for CorporateActionType.DIVIDEND (SYMBOL_CHANGE is skipped by caller).
+    if act.cash_amount > _ZERO and prev_close is not None and prev_close > act.cash_amount:
+        return (prev_close - act.cash_amount) / prev_close, _ONE, ""
     return _ONE, _ONE, ""
 
 
@@ -322,11 +394,30 @@ def adjust_prices_strict(
         if act.isin and act.new_isin and act.isin.upper() != act.new_isin.upper():
             isin_map[act.isin.upper()] = act.new_isin.upper()
 
+    # Build canonical symbol -> ISIN lookup from bars (preferred, bhavcopy truth) and actions
+    # so one-sided ISIN presence (e.g. R1: action has ISIN, legacy bar lacks ISIN) still matches.
+    sym_to_bar_isin: dict[str, str] = {}
+    for bar in sorted(raw_bars, key=lambda b: (b.trade_date, b.symbol)):
+        can_sym = resolve_canonical_symbol(bar.symbol, sym_map)
+        can_isin = resolve_canonical_isin(bar.isin, isin_map)
+        if can_isin:
+            sym_to_bar_isin[can_sym] = can_isin
+    sym_to_act_isin: dict[str, str] = {}
+    for act in actions:
+        can_sym = resolve_canonical_symbol(act.symbol, sym_map)
+        can_isin = resolve_canonical_isin(act.isin, isin_map)
+        if can_isin and can_sym not in sym_to_bar_isin:
+            sym_to_act_isin[can_sym] = can_isin
+
     # Group bars by canonical identity (preferring canonical ISIN chain, falling back to symbol chain).
     grouped: dict[str, list[tuple[RawBar, str, str]]] = {}
     for bar in sorted(raw_bars, key=lambda b: (b.trade_date, b.symbol)):
         can_sym = resolve_canonical_symbol(bar.symbol, sym_map)
-        can_isin = resolve_canonical_isin(bar.isin, isin_map)
+        can_isin = (
+            resolve_canonical_isin(bar.isin, isin_map)
+            or sym_to_bar_isin.get(can_sym, "")
+            or sym_to_act_isin.get(can_sym, "")
+        )
         cid = can_isin if can_isin else can_sym
         grouped.setdefault(cid, []).append((bar, can_sym, can_isin))
 
@@ -336,7 +427,11 @@ def adjust_prices_strict(
 
     for act in actions:
         can_sym = resolve_canonical_symbol(act.symbol, sym_map)
-        can_isin = resolve_canonical_isin(act.isin, isin_map)
+        can_isin = (
+            resolve_canonical_isin(act.isin, isin_map)
+            or sym_to_bar_isin.get(can_sym, "")
+            or sym_to_act_isin.get(can_sym, "")
+        )
         cid = can_isin if can_isin else can_sym
         if act.action_type != CorporateActionType.SYMBOL_CHANGE and act.ex_date is None:
             record_date_only_syms.add(can_sym)
@@ -344,6 +439,20 @@ def adjust_prices_strict(
                 f"{can_sym}: {act.action_type.value} has record_date={act.record_date} but no ex_date"
             )
             continue
+        if act.action_type != CorporateActionType.SYMBOL_CHANGE and act.ex_date is not None:
+            matched_entries = grouped.get(cid)
+            if not matched_entries:
+                raise CorporateActionDataError(
+                    f"Orphan corporate action for {act.symbol} (ISIN={act.isin or 'none'}) "
+                    f"on {act.ex_date.isoformat()}: matches no price bars."
+                )
+            bar_dates = [e[0].trade_date for e in matched_entries]
+            if not (min(bar_dates) <= act.ex_date <= max(bar_dates)):
+                raise CorporateActionDataError(
+                    f"Orphan corporate action for {act.symbol} (ISIN={act.isin or 'none'}) "
+                    f"on {act.ex_date.isoformat()}: outside bar date range "
+                    f"{min(bar_dates).isoformat()}..{max(bar_dates).isoformat()}."
+                )
         actions_by_cid.setdefault(cid, []).append(act)
 
     excluded: dict[str, str] = {}

@@ -57,12 +57,15 @@ def _make_auth(tmp_path: Path, *, cookie_secure: bool = True, clock: FixedClock 
 
 
 def _make_firm(tmp_path: Path) -> TradingFirm:
+    from tests.fixtures.synthetic_market_data import seed_fixture_store
+
     cfg = load_config(PROJECT_ROOT)
     cfg.firm.db_path = str(tmp_path / "firm.db")
     cfg.firm.kill_switch_file = str(tmp_path / "kill_switch.state")
     cfg.firm.audit_anchor_file = str(tmp_path / "audit_anchors.jsonl")
     cfg.firm.allow_dev_self_sign = True
-    return TradingFirm(cfg)
+    seed_fixture_store(cfg.firm.db_path)
+    return TradingFirm(cfg, enforce_non_synthetic=False)
 
 
 def _totp_at(clk: FixedClock) -> str:

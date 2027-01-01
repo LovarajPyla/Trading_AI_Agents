@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures.synthetic_market_data import seed_fixture_store
 from trading_firm.adapters.clock import FixedClock
 from trading_firm.agents.firm import TradingFirm
 from trading_firm.config import load_config
@@ -26,7 +27,8 @@ def firm(tmp_path: Path) -> TradingFirm:
     cfg.firm.audit_anchor_file = str(tmp_path / "audit_anchors.jsonl")
     # Explicit paper-only opt-in for E2E fixtures (default in config/firm.yaml is False!)
     cfg.firm.allow_dev_self_sign = True
-    return TradingFirm(cfg, clock=FixedClock(TEST_FRESH_NOW_UTC))
+    seed_fixture_store(cfg.firm.db_path)
+    return TradingFirm(cfg, clock=FixedClock(TEST_FRESH_NOW_UTC), enforce_non_synthetic=False)
 
 
 @pytest.fixture

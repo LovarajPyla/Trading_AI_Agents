@@ -175,3 +175,36 @@ def generate_sample_market_data(
         benchmark,
         announcements,
     )
+
+
+def seed_fixture_store(
+    db_path: Any,
+    *,
+    seed: int = 42,
+    n_days: int = 900,
+    is_synthetic: bool = True,
+    source_name: str = "test_fixture_synthetic_seed_42",
+) -> None:
+    """Populate a MarketDataStore strictly for offline tests with explicit provenance metadata."""
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from trading_firm.data.store import MarketDataStore
+    from trading_firm.domain.market_data import DataProvenance
+
+    prices_df, membership_df, benchmark, announcements = generate_sample_market_data(
+        seed=seed, n_days=n_days
+    )
+    store = MarketDataStore(Path(db_path))
+    prov = DataProvenance(
+        source_name=source_name,
+        source_url="offline://tests/fixtures/synthetic_market_data.py",
+        retrieved_at=datetime(2026, 6, 12, 10, 15, tzinfo=UTC),
+        adjustment_method="synthetic_test_fixture",
+        license_note="TEST FIXTURE ONLY — strictly forbidden in production paths.",
+        content_hash=f"fixture_seed_{seed}_days_{n_days}",
+        is_official=False,
+        is_synthetic=is_synthetic,
+    )
+    store.load_dataframes(prices_df, membership_df, benchmark, announcements, provenance=prov)
+

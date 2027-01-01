@@ -95,3 +95,25 @@ def test_no_legacy_control_or_paper_broker_imports() -> None:
                         f"{path}: forbidden legacy import from '{node.module}'"
                     )
 
+
+FORBIDDEN_SYNTHETIC_MODULES = (
+    "trading_firm.data.sample_data",
+    "tests.fixtures.synthetic_market_data",
+)
+
+
+def test_no_synthetic_data_imports_in_production_src() -> None:
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    for path in sorted(src_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(FORBIDDEN_SYNTHETIC_MODULES), (
+                        f"{path}: forbidden synthetic data import '{alias.name}' in src/"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(FORBIDDEN_SYNTHETIC_MODULES), (
+                    f"{path}: forbidden synthetic data import from '{node.module}' in src/"
+                )
+

@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from trading_firm.adapters.calendar_yaml import load_market_calendar
+from trading_firm.adapters.market_profile_yaml import load_market_profile
 from trading_firm.agents.ceo import CEOAgent
 from trading_firm.agents.control_view import (
     parse_signed_approval,
@@ -45,6 +46,12 @@ from trading_firm.domain.holdout import (
     compute_code_hash_from_sources,
 )
 from trading_firm.domain.kill_switch import KillSwitchTrippedError
+from trading_firm.domain.market_data import (
+    HONEST_BACKTEST_LIMITATIONS,
+    SyntheticDataRefusedError,
+    ensure_non_synthetic,
+)
+from trading_firm.domain.market_profile import MarketProfile
 from trading_firm.domain.order_gate import OrderRejectedError
 from trading_firm.domain.types import (
     ActorRole,
@@ -89,14 +96,23 @@ class TradingFirm:
         owner_public_key_b64: str | None = None,
         clock: ClockPort | None = None,
         calendar: MarketCalendar | None = None,
+        market_profile: MarketProfile | None = None,
+        enforce_non_synthetic: bool = True,
     ) -> None:
         self.config = config or load_config(root_dir)
         self.specs = SpecCatalog(self.config.specs_path)
         self.calendar: MarketCalendar = calendar or load_market_calendar(self.config.calendar_path)
+        profile_path = self.config.root_dir / "config" / "markets" / "nse_eq.yaml"
+        self.market_profile: MarketProfile | None = (
+            market_profile
+            if market_profile is not None
+            else (load_market_profile(profile_path) if profile_path.exists() else None)
+        )
+        self._enforce_non_synthetic = enforce_non_synthetic
 
-        # Market data store (auto-seeded deterministically if empty; replaced in Slice 5 / F6)
+        # Market data store — NO automatic synthetic seeding (B3).
+        # Operators must import real EOD data (e.g. `trading-firm data import-bhavcopy`).
         self.data_store = MarketDataStore(self.config.db_file)
-        self.data_store.ensure_seeded()
 
         # Single hardened control plane — sole BrokerPort lives privately inside order_gate.
         self.control_plane = build_control_plane(
@@ -391,6 +407,15 @@ class TradingFirm:
             }
         )
 
+    def _attach_report_provenance(self, report: BacktestReport) -> None:
+        prov = self.data_store.get_provenance()
+        report.data_source_name = prov.source_name if prov is not None else "MISSING"
+        report.data_is_official = prov.is_official if prov is not None else False
+        report.data_is_synthetic = prov.is_synthetic if prov is not None else False
+        report.data_adjustment_method = prov.adjustment_method if prov is not None else "unknown"
+        report.survivorship_warning = self.data_store.survivorship_warning()
+        report.limitations = list(HONEST_BACKTEST_LIMITATIONS)
+
     def run_backtest(
         self,
         *,
@@ -398,6 +423,14 @@ class TradingFirm:
         in_sample_only: bool = False,
     ) -> BacktestReport:
         from trading_firm.adapters.holdout_sqlite import SqliteHoldoutRegistry
+
+        if not self.data_store.has_data():
+            raise RuntimeError(
+                "No market data loaded. Import real EOD data first via "
+                "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
+            )
+        if self._enforce_non_synthetic:
+            ensure_non_synthetic(self.data_store.get_provenance(), context="backtest")
 
         clk = self.control_plane.clock
         schedules = self.config.to_domain_cost_schedules()
@@ -440,6 +473,7 @@ class TradingFirm:
             report.holdout_contaminated = status == HoldoutStatus.BURNED_LINEAGE
             report.code_hash = code_hash
             report.data_snapshot_hash = in_sample_hash
+            self._attach_report_provenance(report)
             self.last_backtest = report
             self._save_snapshot("last_backtest", report.model_dump_json())
             return report
@@ -518,6 +552,7 @@ class TradingFirm:
         )
         report.code_hash = code_hash
         report.data_snapshot_hash = in_sample_hash
+        self._attach_report_provenance(report)
         rec = registry.record_evaluation(
             ver,
             {
@@ -591,6 +626,86 @@ class TradingFirm:
             return res
 
         latest_date, latest_prices = self.data_store.get_latest_prices()
+        if not latest_date or not latest_prices:
+            msg = (
+                "No market data loaded. Import real EOD data via "
+                "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
+            )
+            self.audit_log.append(
+                DomainEvent(
+                    event_type="no_market_data_blocked",
+                    actor_id="control_layer",
+                    actor_role=ActorRole.CONTROL_LAYER,
+                    payload={"reason": msg},
+                    run_id=run_id,
+                    severity="CRITICAL",
+                )
+            )
+            report_md = self.ceo.compose_daily_report(
+                goal=goal,
+                run_id=run_id,
+                status="BLOCKED_NO_MARKET_DATA",
+                research=None,
+                backtest=None,
+                execution=None,
+                report=self.last_backtest,
+                approvals=[],
+                escalations=[msg],
+                citations=citations,
+            )
+            res = FirmCycleResult(
+                run_id=run_id,
+                goal=goal,
+                finished_at=self.control_plane.clock.now_utc(),
+                status="BLOCKED_NO_MARKET_DATA",
+                kill_switch_armed=self.kill_switch.is_armed(),
+                escalations=[msg],
+                daily_report_markdown=report_md,
+                sources=citations.all(),
+            )
+            self.last_cycle = res
+            return res
+
+        if self._enforce_non_synthetic:
+            try:
+                ensure_non_synthetic(self.data_store.get_provenance(), context="firm.run_cycle")
+            except SyntheticDataRefusedError as exc:
+                msg = str(exc)
+                self.audit_log.append(
+                    DomainEvent(
+                        event_type="synthetic_data_blocked",
+                        actor_id="control_layer",
+                        actor_role=ActorRole.CONTROL_LAYER,
+                        payload={"error": msg},
+                        run_id=run_id,
+                        severity="CRITICAL",
+                    )
+                )
+                report_md = self.ceo.compose_daily_report(
+                    goal=goal,
+                    run_id=run_id,
+                    status="BLOCKED_SYNTHETIC_DATA",
+                    research=None,
+                    backtest=None,
+                    execution=None,
+                    report=self.last_backtest,
+                    approvals=[],
+                    escalations=[msg],
+                    citations=citations,
+                )
+                res = FirmCycleResult(
+                    run_id=run_id,
+                    goal=goal,
+                    finished_at=self.control_plane.clock.now_utc(),
+                    status="BLOCKED_SYNTHETIC_DATA",
+                    kill_switch_armed=self.kill_switch.is_armed(),
+                    escalations=[msg],
+                    daily_report_markdown=report_md,
+                    sources=citations.all(),
+                )
+                self.last_cycle = res
+                return res
+
         latest_bar_day = date.fromisoformat(latest_date)
         now_for_freshness = self.control_plane.clock.now_utc()
         try:
@@ -703,7 +818,7 @@ class TradingFirm:
         src_prices = citations.add(
             "price_history",
             f"NIFTY100 PIT ({data_summary['start_date']}..{latest_date})",
-            "Local SQLite Store (synthetic NSE seed 42)",
+            f"SQLite Store ({data_summary['source_name']}, official={data_summary['is_official']})",
             latest_date,
         )
         src_filings = citations.add(
@@ -1130,6 +1245,8 @@ class TradingFirm:
             "firm_name": self.config.firm.name,
             "mode": self.config.firm.mode,
             "account_id": self.control_plane.account_id,
+            "market_id": self.market_profile.market_id if self.market_profile else self.config.firm.market,
+            "currency": self.market_profile.currency if self.market_profile else "INR",
             "universe": self.config.firm.universe,
             "kill_switch": to_schema_kill_state(self.kill_switch.get_state()).model_dump(mode="json"),
             "portfolio": portfolio.model_dump(mode="json"),

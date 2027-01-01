@@ -125,15 +125,19 @@ def test_ed25519_verification_rejects_wrong_key_tampering_mode_account_and_windo
 
 
 def test_external_public_key_mode_refuses_unsigned_approval(tmp_path: Path) -> None:
+    from tests.fixtures.synthetic_market_data import seed_fixture_store
+
     owner = Ed25519OwnerSigner.generate()
     cfg = load_config(PROJECT_ROOT)
     cfg.firm.db_path = str(tmp_path / "firm.db")
     cfg.firm.kill_switch_file = str(tmp_path / "ks.state")
     cfg.firm.audit_anchor_file = str(tmp_path / "anchor.jsonl")
+    seed_fixture_store(cfg.firm.db_path)
     firm = TradingFirm(
         cfg,
         owner_public_key_b64=owner.public_key_base64(),
         clock=FixedClock(datetime(2026, 6, 12, 10, 15, tzinfo=UTC)),
+        enforce_non_synthetic=False,
     )
     # Server holds NO private key!
     assert firm._owner_handle.approval_signer is None
@@ -181,12 +185,15 @@ def test_atomic_claim_and_consume_rolls_back_on_conflict(tmp_path: Path) -> None
 def test_unresolved_unknown_orders_resolved_by_broker_lookup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.fixtures.synthetic_market_data import seed_fixture_store
+
     cfg = load_config(PROJECT_ROOT)
     cfg.firm.db_path = str(tmp_path / "res.db")
     cfg.firm.kill_switch_file = str(tmp_path / "ks.state")
     cfg.firm.audit_anchor_file = str(tmp_path / "anchor.jsonl")
     cfg.firm.allow_dev_self_sign = True
-    firm = TradingFirm(cfg)
+    seed_fixture_store(cfg.firm.db_path)
+    firm = TradingFirm(cfg, enforce_non_synthetic=False)
     store = firm.control_plane.idempotency
 
     # Simulate an executed order whose idempotency row stayed UNKNOWN after a crash

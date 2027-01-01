@@ -93,6 +93,18 @@ class _FlakyBroker:
     def get_fills(self, limit: int = 100) -> list[Fill]:
         return self.fills[:limit]
 
+    def get_order_status(self, order_id: str) -> object:
+        from trading_firm.domain.types import BrokerOrderLookupResult, BrokerOrderStatus
+
+        for f in self.fills:
+            if f.order_id == order_id:
+                return BrokerOrderLookupResult(order_id, BrokerOrderStatus.FILLED, fill=f)
+        if getattr(self, "reject_lookup", False):
+            return BrokerOrderLookupResult(order_id, BrokerOrderStatus.REJECTED, reason="broker_rejected")
+        if getattr(self, "lookup_error", False):
+            raise RuntimeError("lookup down")
+        return BrokerOrderLookupResult(order_id, BrokerOrderStatus.NOT_FOUND)
+
 
 class _RejectClaimIdem(InMemoryIdempotencyStore):
     def try_claim(self, key: str, order_id: str, claimed_at: datetime) -> bool:
@@ -200,12 +212,37 @@ def test_order_gate_remaining_branches(tmp_path: Path) -> None:
     apr1 = signer.sign(approval_id="a1", order=ord1, owner_id="own", approved_at=NOW, expires_at=NOW + timedelta(hours=1))
     with pytest.raises(RuntimeError, match="broker socket down"):
         gate.execute(apr1)
-    # F2 invariant: ambiguous broker error marks key UNKNOWN (never auto-retried / released!)
+    # F5 invariant: ambiguous broker error marks key UNKNOWN_EXECUTION (never auto-retried / released!)
     assert idem.exists("i1") is True
-    assert idem.list_unresolved() == [("i1", "o1", "UNKNOWN")]
+    assert idem.list_unresolved() == [("i1", "o1", "UNKNOWN_EXECUTION")]
+    # Lookup error keeps UNKNOWN_EXECUTION
+    broker.lookup_error = True  # type: ignore[attr-defined]
+    assert gate.resolve_unresolved_orders() == [("i1", "UNKNOWN_EXECUTION")]
+    broker.lookup_error = False  # type: ignore[attr-defined]
     # When broker lookup reports the fill, resolve_unresolved_orders marks it EXECUTED
     broker.fills.append(Fill("f_lookup", "o1", "TCS", OrderSide.BUY, 1, Decimal("100"), Decimal("100"), Decimal("100"), Decimal("0"), Decimal("0"), NOW))
     assert gate.resolve_unresolved_orders() == [("i1", "EXECUTED")]
+    assert idem.list_unresolved() == []
+    # Cover REJECTED lookup + owner_resolve_unknown + get_order_status delegation
+    idem.try_claim("i_rej", "o_rej", NOW)
+    idem.mark_unknown("i_rej")
+    broker.reject_lookup = True  # type: ignore[attr-defined]
+    assert gate.resolve_unresolved_orders() == [("i_rej", "CONFIRMED_REJECTED")]
+    broker.reject_lookup = False  # type: ignore[attr-defined]
+    assert gate.get_order_status("o_rej") is not None
+    owner_tok = tokens.issue(
+        actor_id="own",
+        role=ActorRole.OWNER,
+        issued_at=NOW,
+        ttl=timedelta(hours=1),
+        scopes=frozenset({PermissionAction.APPROVE_ORDERS}),
+        nonce="n_own_ow",
+    )
+    idem.try_claim("i_ow", "o_ow", NOW)
+    idem.mark_unknown("i_ow")
+    with pytest.raises(ValueError, match="confirm_not_filled"):
+        gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=False, note="ok")
+    gate.owner_resolve_unknown(owner_tok, "i_ow", confirm_not_filled=True, note="Confirmed absent")
     assert idem.list_unresolved() == []
 
     # 2. Fresh order + approval after resolution succeeds + get_fills + day rollover + race claim/consume rejection

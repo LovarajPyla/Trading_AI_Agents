@@ -19,6 +19,7 @@ from trading_firm.domain.corporate_actions import (
     AdjustedBar,
     CorporateActionRecord,
     CorporateActionType,
+    CoverageEvidenceKind,
     JumpWaiver,
     PriceAdjustmentResult,
     RawBar,
@@ -228,6 +229,13 @@ class MarketDataStore:
                     conn.execute(
                         f"ALTER TABLE prices ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
                     )
+            bm_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(benchmark)").fetchall()
+            }
+            if "close_txt" not in bm_cols:
+                conn.execute(
+                    "ALTER TABLE benchmark ADD COLUMN close_txt TEXT NOT NULL DEFAULT ''"
+                )
             dp_cols = {
                 str(r["name"]) for r in conn.execute("PRAGMA table_info(dataset_provenance)").fetchall()
             }
@@ -243,6 +251,40 @@ class MarketDataStore:
                     conn.execute(
                         f"ALTER TABLE index_membership ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
                     )
+            cov_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(corporate_actions_coverage)").fetchall()
+            }
+            if "evidence_kind" not in cov_cols:
+                conn.execute(
+                    "ALTER TABLE corporate_actions_coverage ADD COLUMN evidence_kind TEXT NOT NULL DEFAULT 'OPERATOR_ASSERTION'"
+                )
+            if "receipt_hash" not in cov_cols:
+                conn.execute(
+                    "ALTER TABLE corporate_actions_coverage ADD COLUMN receipt_hash TEXT NOT NULL DEFAULT ''"
+                )
+        self.backfill_decimal_text_columns()
+
+    def backfill_decimal_text_columns(self) -> None:
+        """Idempotently backfill empty *_txt columns from legacy REAL columns without overwriting exact TEXT."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE prices
+                SET open_txt = CASE WHEN open_txt = '' THEN CAST(open AS TEXT) ELSE open_txt END,
+                    high_txt = CASE WHEN high_txt = '' THEN CAST(high AS TEXT) ELSE high_txt END,
+                    low_txt = CASE WHEN low_txt = '' THEN CAST(low AS TEXT) ELSE low_txt END,
+                    close_txt = CASE WHEN close_txt = '' THEN CAST(close AS TEXT) ELSE close_txt END
+                WHERE open_txt = '' OR high_txt = '' OR low_txt = '' OR close_txt = ''
+                """
+            )
+            conn.execute(
+                """
+                UPDATE benchmark
+                SET close_txt = CAST(close AS TEXT)
+                WHERE close_txt = ''
+                """
+            )
 
     def has_data(self) -> bool:
         with self._connect() as conn:
@@ -310,6 +352,7 @@ class MarketDataStore:
         benchmark: pd.Series | None = None,
         membership_intervals: Sequence[ConstituentInterval] | None = None,
         factor_tolerance_pct: Decimal = Decimal("15.0"),
+        calendar: Any = None,
     ) -> None:
         """Persist raw OHLCV bars (exact Decimal TEXT + ISIN) and DataProvenance.
 
@@ -356,14 +399,18 @@ class MarketDataStore:
                 )
             if benchmark is not None and not benchmark.empty:
                 conn.executemany(
-                    "INSERT OR REPLACE INTO benchmark (date, close) VALUES (?, ?)",
-                    [(str(idx), float(val)) for idx, val in benchmark.items()],
+                    "INSERT OR REPLACE INTO benchmark (date, close, close_txt) VALUES (?, ?, ?)",
+                    [
+                        (str(idx), float(Decimal(str(val))), str(Decimal(str(val))))
+                        for idx, val in benchmark.items()
+                    ],
                 )
         self.set_provenance(provenance)
         if self.get_corporate_actions_meta() is not None:
             self.recompute_adjusted_prices(
                 factor_tolerance_pct=factor_tolerance_pct,
                 updated_at=provenance.retrieved_at,
+                calendar=calendar,
             )
 
     def get_raw_ohlcv_bars(self, *, holdout_guard: HoldoutGuard | None = None) -> list[RawBar]:
@@ -448,6 +495,12 @@ class MarketDataStore:
         adjustment_method: str = "",
         updated_at: datetime | None = None,
     ) -> None:
+        if not raw_input_hash.strip():
+            raise ValueError("save_adjusted_bars requires non-empty raw_input_hash metadata (F1)")
+        if not actions_input_hash.strip():
+            raise ValueError("save_adjusted_bars requires non-empty actions_input_hash metadata (F1)")
+        if not adjustment_method.strip():
+            raise ValueError("save_adjusted_bars requires non-empty adjustment_method metadata (F1)")
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM adjusted_prices")
             conn.executemany(
@@ -472,21 +525,25 @@ class MarketDataStore:
                     for b in adjusted_bars
                 ],
             )
-            if raw_input_hash or actions_input_hash:
-                ts = updated_at.isoformat() if updated_at is not None else ""
-                conn.execute(
-                    """
-                    INSERT INTO adjusted_prices_meta (
-                        id, raw_input_hash, actions_input_hash, adjustment_method, updated_at
-                    ) VALUES (1, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        raw_input_hash = excluded.raw_input_hash,
-                        actions_input_hash = excluded.actions_input_hash,
-                        adjustment_method = excluded.adjustment_method,
-                        updated_at = excluded.updated_at
-                    """,
-                    (raw_input_hash, actions_input_hash, adjustment_method, ts),
-                )
+            ts = updated_at.isoformat() if updated_at is not None else ""
+            conn.execute(
+                """
+                INSERT INTO adjusted_prices_meta (
+                    id, raw_input_hash, actions_input_hash, adjustment_method, updated_at
+                ) VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    raw_input_hash = excluded.raw_input_hash,
+                    actions_input_hash = excluded.actions_input_hash,
+                    adjustment_method = excluded.adjustment_method,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    raw_input_hash.strip(),
+                    actions_input_hash.strip(),
+                    adjustment_method.strip(),
+                    ts,
+                ),
+            )
 
     def get_adjusted_prices_meta(self) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -499,6 +556,7 @@ class MarketDataStore:
         factor_tolerance_pct: Decimal = Decimal("15.0"),
         include_dividends: bool = False,
         updated_at: datetime | None = None,
+        calendar: Any = None,
     ) -> PriceAdjustmentResult:
         """Recompute derived ``adjusted_prices`` from exact raw bars + stored actions (F3)."""
         raw_bars = self.get_raw_ohlcv_bars()
@@ -510,6 +568,7 @@ class MarketDataStore:
             actions,
             factor_tolerance_pct=factor_tolerance_pct,
             include_dividends=include_dividends,
+            calendar=calendar,
         )
         self.save_adjusted_bars(
             adj_res.adjusted_bars,
@@ -651,8 +710,9 @@ class MarketDataStore:
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO corporate_actions_coverage (
-                    symbol, start_date, end_date, row_count, source, retrieved_at, content_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    symbol, start_date, end_date, row_count, source, retrieved_at, content_hash,
+                    evidence_kind, receipt_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -663,6 +723,8 @@ class MarketDataStore:
                         c.source,
                         c.retrieved_at.isoformat(),
                         c.content_hash,
+                        c.evidence_kind.value,
+                        c.receipt_hash,
                     )
                     for c in coverage_records
                 ],
@@ -720,6 +782,10 @@ class MarketDataStore:
                 source=str(r["source"]),
                 retrieved_at=datetime.fromisoformat(str(r["retrieved_at"])),
                 content_hash=str(r["content_hash"]),
+                evidence_kind=CoverageEvidenceKind(
+                    str(r["evidence_kind"] or CoverageEvidenceKind.OPERATOR_ASSERTION.value)
+                ),
+                receipt_hash=str(r["receipt_hash"] or ""),
             )
             for r in rows
         ]
@@ -800,17 +866,38 @@ class MarketDataStore:
         *,
         provenance: DataProvenance | None = None,
     ) -> None:
+        px_rows = []
+        for row in prices_df.itertuples(index=False):
+            o_d = Decimal(str(row.open))
+            h_d = Decimal(str(row.high))
+            l_d = Decimal(str(row.low))
+            c_d = Decimal(str(row.close))
+            isin_s = str(getattr(row, "isin", "") or "").upper()
+            px_rows.append(
+                (
+                    str(row.date),
+                    str(row.symbol).upper(),
+                    float(o_d),
+                    float(h_d),
+                    float(l_d),
+                    float(c_d),
+                    int(str(row.volume)),
+                    isin_s,
+                    str(o_d),
+                    str(h_d),
+                    str(l_d),
+                    str(c_d),
+                )
+            )
         with self._lock, self._connect() as conn:
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO prices (date, symbol, open, high, low, close, volume)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO prices (
+                    date, symbol, open, high, low, close, volume,
+                    isin, open_txt, high_txt, low_txt, close_txt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                list(
-                    prices_df[["date", "symbol", "open", "high", "low", "close", "volume"]].itertuples(
-                        index=False, name=None
-                    )
-                ),
+                px_rows,
             )
             conn.executemany(
                 """
@@ -824,8 +911,11 @@ class MarketDataStore:
                 ),
             )
             conn.executemany(
-                "INSERT OR REPLACE INTO benchmark (date, close) VALUES (?, ?)",
-                [(str(idx), float(val)) for idx, val in benchmark.items()],
+                "INSERT OR REPLACE INTO benchmark (date, close, close_txt) VALUES (?, ?, ?)",
+                [
+                    (str(idx), float(Decimal(str(val))), str(Decimal(str(val))))
+                    for idx, val in benchmark.items()
+                ],
             )
             if announcements:
                 conn.execute("DELETE FROM announcements")
@@ -850,19 +940,31 @@ class MarketDataStore:
         if provenance is not None:
             self.set_provenance(provenance)
 
+    def get_raw_date_bounds(self) -> tuple[date, date] | None:
+        """Return exact (min_date, max_date) from prices without float conversion (F3)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT MIN(date) AS min_d, MAX(date) AS max_d FROM prices").fetchone()
+        if row is None or not row["min_d"] or not row["max_d"]:
+            return None
+        return date.fromisoformat(str(row["min_d"])), date.fromisoformat(str(row["max_d"]))
+
     def get_close_matrix(self, *, holdout_guard: HoldoutGuard | None = None) -> pd.DataFrame:
         with self._connect() as conn:
             if holdout_guard is not None:
                 cutoff = holdout_guard.in_sample_cutoff_iso()
                 df = pd.read_sql_query(
-                    "SELECT date, symbol, close FROM prices WHERE date < ? ORDER BY date, symbol",
+                    "SELECT date, symbol, CASE WHEN close_txt != '' THEN close_txt ELSE CAST(close AS TEXT) END AS close FROM prices WHERE date < ? ORDER BY date, symbol",
                     conn,
                     params=(cutoff,),
                 )
             else:
-                df = pd.read_sql_query("SELECT date, symbol, close FROM prices ORDER BY date, symbol", conn)
+                df = pd.read_sql_query(
+                    "SELECT date, symbol, CASE WHEN close_txt != '' THEN close_txt ELSE CAST(close AS TEXT) END AS close FROM prices ORDER BY date, symbol",
+                    conn,
+                )
         if df.empty:
             return pd.DataFrame()
+        df["close"] = df["close"].astype(float)
         piv = df.pivot(index="date", columns="symbol", values="close").sort_index()
         if holdout_guard is not None:
             holdout_guard.assert_in_sample_dates(piv.index.tolist())
@@ -874,23 +976,36 @@ class MarketDataStore:
                 "SELECT symbol, start_date, end_date, sector FROM index_membership ORDER BY symbol", conn
             )
 
-    def get_benchmark(self, *, holdout_guard: HoldoutGuard | None = None) -> pd.Series:
+    def get_benchmark_decimal(self, *, holdout_guard: HoldoutGuard | None = None) -> dict[str, Decimal]:
+        """Authoritative exact Decimal benchmark close series (F3)."""
         with self._connect() as conn:
             if holdout_guard is not None:
                 cutoff = holdout_guard.in_sample_cutoff_iso()
-                df = pd.read_sql_query(
-                    "SELECT date, close FROM benchmark WHERE date < ? ORDER BY date",
-                    conn,
-                    params=(cutoff,),
-                )
+                rows = conn.execute(
+                    "SELECT date, close, close_txt FROM benchmark WHERE date < ? ORDER BY date",
+                    (cutoff,),
+                ).fetchall()
             else:
-                df = pd.read_sql_query("SELECT date, close FROM benchmark ORDER BY date", conn)
-        if df.empty:
-            return pd.Series(dtype=float)
-        ser = pd.Series(df["close"].to_numpy(dtype=float), index=df["date"].tolist(), name="NIFTY100_IDX")
+                rows = conn.execute(
+                    "SELECT date, close, close_txt FROM benchmark ORDER BY date"
+                ).fetchall()
+        out = {
+            str(r["date"]): Decimal(str(r["close_txt"]).strip() or str(r["close"]))
+            for r in rows
+        }
         if holdout_guard is not None:
-            holdout_guard.assert_in_sample_dates(ser.index.tolist())
-        return ser
+            holdout_guard.assert_in_sample_dates(list(out.keys()))
+        return out
+
+    def get_benchmark(self, *, holdout_guard: HoldoutGuard | None = None) -> pd.Series:
+        dec_map = self.get_benchmark_decimal(holdout_guard=holdout_guard)
+        if not dec_map:
+            return pd.Series(dtype=float)
+        return pd.Series(
+            [float(v) for v in dec_map.values()],
+            index=list(dec_map.keys()),
+            name="NIFTY100_IDX",
+        )
 
     def get_announcements(self, *, holdout_guard: HoldoutGuard | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -930,16 +1045,24 @@ class MarketDataStore:
             ).fetchall()
         return {str(r["symbol"]) for r in rows}
 
-    def get_latest_prices(self) -> tuple[str, dict[str, float]]:
+    def get_latest_prices_decimal(self) -> tuple[str, dict[str, Decimal]]:
+        """Authoritative exact Decimal latest raw closes from close_txt (F3)."""
         with self._connect() as conn:
             row = conn.execute("SELECT MAX(date) AS max_d FROM prices").fetchone()
             if not row or not row["max_d"]:
                 return "", {}
             max_d = str(row["max_d"])
             px_rows = conn.execute(
-                "SELECT symbol, close FROM prices WHERE date = ?", (max_d,)
+                "SELECT symbol, close, close_txt FROM prices WHERE date = ?", (max_d,)
             ).fetchall()
-        return max_d, {str(r["symbol"]): float(r["close"]) for r in px_rows}
+        return max_d, {
+            str(r["symbol"]).upper(): Decimal(str(r["close_txt"]).strip() or str(r["close"]))
+            for r in px_rows
+        }
+
+    def get_latest_prices(self) -> tuple[str, dict[str, float]]:
+        max_d, dec_px = self.get_latest_prices_decimal()
+        return max_d, {sym: float(val) for sym, val in dec_px.items()}
 
     def get_active_members(self, as_of_date: str) -> set[str]:
         with self._connect() as conn:

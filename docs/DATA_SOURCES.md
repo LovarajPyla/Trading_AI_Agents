@@ -33,3 +33,7 @@
 - Corporate-action adjustment methodologies differ across data vendors.
 - Survivorship gaps exist wherever delisted constituent histories are unavailable.
 - Backtest fills model statutory costs and fixed slippage assumptions, not full order-book queue priority.
+
+## Corporate-Action Coverage Evidence Tiers (Slice 6c F4)
+- **`OPERATOR_ASSERTION`**: Produced by operator-supplied CSV + `--manifest` JSON (`load_coverage_manifest()`). Operator manifests **cannot** impersonate `nse_corporate_actions_api` or `provider_receipt`, carry `receipt_hash=""`, and are **never** proof of exchange completeness. Permitted in `paper` mode only (`strategy.require_provider_receipt: false` default) with explicit warning label.
+- **`PROVIDER_RECEIPT`**: Produced by `NseCorporateActionsAdapter.fetch_for_symbols()` or independently verified offline via `verify_provider_receipt_bundle()` binding `provider`, `request_url`, `request_params` (`symbol`, `from_date`, `to_date`), `http_status == 200`, `retrieved_at <= clock.now_utc()`, symbols, and the recomputed SHA-256 of raw HTTP response bytes. Unconditionally required in `live` mode (`enforce_mode_safety()`).

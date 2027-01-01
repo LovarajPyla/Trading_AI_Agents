@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from trading_firm.domain.costs import compute_india_equity_costs_decimal, quantize_inr, resolve_cost_schedule
 from trading_firm.domain.types import (
+    BrokerOrderLookupResult,
+    BrokerOrderStatus,
     CostSchedule,
     Fill,
     OrderRequest,
@@ -91,6 +93,9 @@ class DecimalPaperBroker:
                     filled_at TEXT NOT NULL
                 )
                 """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_dec_paper_fills_order_id ON dec_paper_fills (order_id)"
             )
             row = conn.execute("SELECT id FROM dec_paper_account WHERE id = 1").fetchone()
             if row is None:
@@ -302,6 +307,40 @@ class DecimalPaperBroker:
             )
             for r in rows
         ]
+
+    def get_order_status(self, order_id: str) -> BrokerOrderLookupResult:
+        """Authoritative lookup by order_id directly against dec_paper_fills (no limit cap, F5)."""
+        from datetime import datetime
+
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM dec_paper_fills WHERE order_id = ?", (order_id,)
+            ).fetchone()
+        if r is None:
+            return BrokerOrderLookupResult(
+                order_id=order_id,
+                status=BrokerOrderStatus.NOT_FOUND,
+                reason="no_fill_row_for_order_id",
+            )
+        fill = Fill(
+            fill_id=str(r["fill_id"]),
+            order_id=str(r["order_id"]),
+            symbol=str(r["symbol"]),
+            side=OrderSide(str(r["side"])),
+            quantity=int(r["quantity"]),
+            requested_price=Decimal(str(r["requested_price"])),
+            fill_price=Decimal(str(r["fill_price"])),
+            notional_inr=Decimal(str(r["notional_inr"])),
+            total_charges_inr=Decimal(str(r["total_charges_inr"])),
+            slippage_bps=Decimal(str(r["slippage_bps"])),
+            filled_at=datetime.fromisoformat(str(r["filled_at"])),
+        )
+        return BrokerOrderLookupResult(
+            order_id=order_id,
+            status=BrokerOrderStatus.FILLED,
+            fill=fill,
+            reason="fill_found",
+        )
 
     def apply_corporate_action(self, action: object) -> bool:
         """Apply a verified corporate action (split, bonus, symbol change) to held positions atomically."""

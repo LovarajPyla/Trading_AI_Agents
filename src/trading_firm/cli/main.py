@@ -368,7 +368,7 @@ def import_bhavcopy(
     snap_hash, snap_path = ImmutableSnapshotStore(firm.config.root_dir / snapshot_dir).save_snapshot(
         bars, prov, quality
     )
-    firm.data_store.load_ohlcv_bars(bars, prov)
+    firm.data_store.load_ohlcv_bars(bars, prov, calendar=firm.calendar)
     cas_note = (
         "\nClose methodology notes:\n  - " + "\n  - ".join(prov.close_methodology_notes)
         if prov.close_methodology_notes
@@ -466,6 +466,7 @@ def import_actions(
             actions,
             factor_tolerance_pct=firm.config.strategy.ca_factor_tolerance_pct,
             include_dividends=False,
+            calendar=firm.calendar,
         )
     except (ValueError, CorporateActionDataError) as exc:
         console.print(f"[red bold]Corporate-action import FAILED:[/red bold] {exc}")
@@ -492,6 +493,7 @@ def import_actions(
     )
     console.print(
         f"[green bold]Imported {len(actions)} action(s), covered {len(coverages)} symbol(s)[/green bold]\n"
+        f"Evidence kind: [yellow]OPERATOR_ASSERTION[/yellow] (operator manifest — NOT proof of exchange completeness)\n"
         f"Method: {adj_res.adjustment_method} | Hash: {file_hash[:16]}\n"
         f"Raw input hash: {raw_hash[:16]} | Actions hash: {act_hash[:16]}\n"
         f"Excluded symbols: {adj_res.excluded_symbols or 'none'}\n"

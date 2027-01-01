@@ -23,6 +23,8 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 
+from trading_firm.domain.calendar import MarketCalendar
+
 _Q4 = Decimal("0.0001")
 _Q6 = Decimal("0.000001")
 _ZERO = Decimal("0")
@@ -113,9 +115,43 @@ class CorporateActionRecord:
     note: str = ""
 
 
+class CoverageEvidenceKind(StrEnum):
+    """Distinguishes self-declared operator assertions from verifiable provider receipts (F4)."""
+
+    OPERATOR_ASSERTION = "OPERATOR_ASSERTION"
+    PROVIDER_RECEIPT = "PROVIDER_RECEIPT"
+
+
+def compute_receipt_hash(
+    *,
+    provider: str,
+    request_url: str,
+    request_params: dict[str, str],
+    http_status: int,
+    retrieved_at: datetime,
+    symbols: Sequence[str],
+    start_date: date,
+    end_date: date,
+    response_sha256: str,
+) -> str:
+    """Canonical SHA-256 binding provider request metadata, parameters, and response digest."""
+    payload = {
+        "provider": provider.strip(),
+        "request_url": request_url.strip(),
+        "request_params": {str(k): str(v) for k, v in sorted(request_params.items())},
+        "http_status": http_status,
+        "retrieved_at": retrieved_at.isoformat(),
+        "symbols": sorted({s.strip().upper() for s in symbols if s.strip()}),
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "response_sha256": response_sha256.strip().lower(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ActionCoverageRecord:
-    """Proof that corporate actions were fetched for ``symbol`` over ``[start_date, end_date]``."""
+    """Proof of corporate-action query coverage for ``symbol`` over ``[start_date, end_date]``."""
 
     symbol: str
     start_date: date
@@ -124,6 +160,8 @@ class ActionCoverageRecord:
     source: str
     retrieved_at: datetime
     content_hash: str
+    evidence_kind: CoverageEvidenceKind = CoverageEvidenceKind.OPERATOR_ASSERTION
+    receipt_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,6 +248,32 @@ def compute_actions_inputs_hash(actions: Sequence[CorporateActionRecord]) -> str
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+class FactorVerificationStatus(StrEnum):
+    """Outcome of verifying a parsed SPLIT/BONUS/RIGHTS factor against market bars."""
+
+    VERIFIED = "VERIFIED"
+    MISSING_CALENDAR_EVIDENCE = "MISSING_CALENDAR_EVIDENCE"
+    MISSING_EX_DATE_BAR = "MISSING_EX_DATE_BAR"
+    MISSING_PREV_SESSION_BAR = "MISSING_PREV_SESSION_BAR"
+    NON_ADJACENT_PREV_SESSION = "NON_ADJACENT_PREV_SESSION"
+    FACTOR_MISMATCH = "FACTOR_MISMATCH"
+    UNKNOWN_FACTOR = "UNKNOWN_FACTOR"
+
+
+@dataclass(frozen=True)
+class FactorVerificationRecord:
+    """Explicit verification evidence emitted for every SPLIT/BONUS/RIGHTS action."""
+
+    symbol: str
+    action_type: CorporateActionType
+    ex_date: date
+    status: FactorVerificationStatus
+    expected_factor: Decimal | None = None
+    observed_ratio: Decimal | None = None
+    prev_bar_date: date | None = None
+    detail: str = ""
+
+
 @dataclass(frozen=True)
 class PriceAdjustmentResult:
     """Output of ``adjust_prices_strict`` preserving raw bars unmodified."""
@@ -220,6 +284,7 @@ class PriceAdjustmentResult:
     record_date_only_symbols: tuple[str, ...]
     review_required: tuple[str, ...]
     adjustment_method: str
+    factor_verifications: tuple[FactorVerificationRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,20 +358,38 @@ def assert_action_coverage(
     start_date: date,
     end_date: date,
     coverage_records: Sequence[ActionCoverageRecord],
+    *,
+    require_provider_receipt: bool = False,
 ) -> None:
     """Fail closed if any required symbol lacks contiguous corporate-action fetch coverage.
 
     Note: ``row_count == 0`` IS valid when covered; absence of a coverage record raises.
+    When ``require_provider_receipt=True``, only ``PROVIDER_RECEIPT`` records with a
+    non-empty ``receipt_hash`` satisfy coverage (F4).
     """
+    eligible = (
+        [
+            rec
+            for rec in coverage_records
+            if rec.evidence_kind == CoverageEvidenceKind.PROVIDER_RECEIPT and bool(rec.receipt_hash.strip())
+        ]
+        if require_provider_receipt
+        else list(coverage_records)
+    )
     by_sym: dict[str, list[tuple[date, date]]] = {}
-    for rec in coverage_records:
+    for rec in eligible:
         by_sym.setdefault(rec.symbol.upper(), []).append((rec.start_date, rec.end_date))
 
     gaps: list[str] = []
     for raw_sym in sorted({s.upper() for s in symbols}):
         ranges = sorted(by_sym.get(raw_sym, []))
         if not ranges:
-            gaps.append(f"{raw_sym}: no coverage record")
+            if require_provider_receipt:
+                gaps.append(
+                    f"{raw_sym}: no verified PROVIDER_RECEIPT coverage (OPERATOR_ASSERTION rejected)"
+                )
+            else:
+                gaps.append(f"{raw_sym}: no coverage record")
             continue
         cur_end: date | None = None
         for rs, re in ranges:
@@ -375,6 +458,98 @@ def _compute_price_multiplier(
     return _ONE, _ONE, ""
 
 
+def _verify_factor_against_bars(
+    *,
+    display_sym: str,
+    act: CorporateActionRecord,
+    ex_d: date,
+    p_mult: Decimal,
+    prev_bars: Sequence[RawBar],
+    ex_bars: Sequence[RawBar],
+    calendar: MarketCalendar | None,
+    factor_tolerance_pct: Decimal,
+) -> FactorVerificationRecord:
+    """Strictly verify a SPLIT/BONUS/RIGHTS factor against adjacent raw bars and calendar."""
+    if calendar is None or not (calendar.coverage_start <= ex_d <= calendar.coverage_end):
+        return FactorVerificationRecord(
+            symbol=display_sym,
+            action_type=act.action_type,
+            ex_date=ex_d,
+            status=FactorVerificationStatus.MISSING_CALENDAR_EVIDENCE,
+            expected_factor=_q6(p_mult),
+            detail=f"{display_sym} ({ex_d.isoformat()}): calendar evidence missing for {act.action_type.value} verification",
+        )
+    prev_expected = calendar.previous_trading_day(ex_d)
+    if prev_expected < calendar.coverage_start:
+        return FactorVerificationRecord(
+            symbol=display_sym,
+            action_type=act.action_type,
+            ex_date=ex_d,
+            status=FactorVerificationStatus.MISSING_CALENDAR_EVIDENCE,
+            expected_factor=_q6(p_mult),
+            detail=f"{display_sym} ({ex_d.isoformat()}): calendar does not cover previous trading session {prev_expected.isoformat()}",
+        )
+    if not ex_bars or ex_bars[0].trade_date != ex_d:
+        return FactorVerificationRecord(
+            symbol=display_sym,
+            action_type=act.action_type,
+            ex_date=ex_d,
+            status=FactorVerificationStatus.MISSING_EX_DATE_BAR,
+            expected_factor=_q6(p_mult),
+            detail=f"{display_sym} ({ex_d.isoformat()}): ex-date bar missing; cannot verify {act.action_type.value} factor",
+        )
+    if not prev_bars or prev_bars[-1].close <= _ZERO:
+        return FactorVerificationRecord(
+            symbol=display_sym,
+            action_type=act.action_type,
+            ex_date=ex_d,
+            status=FactorVerificationStatus.MISSING_PREV_SESSION_BAR,
+            expected_factor=_q6(p_mult),
+            detail=f"{display_sym} ({ex_d.isoformat()}): previous-session bar missing; cannot verify {act.action_type.value} factor",
+        )
+    prev_bar = prev_bars[-1]
+    if prev_bar.trade_date != prev_expected:
+        return FactorVerificationRecord(
+            symbol=display_sym,
+            action_type=act.action_type,
+            ex_date=ex_d,
+            status=FactorVerificationStatus.NON_ADJACENT_PREV_SESSION,
+            expected_factor=_q6(p_mult),
+            prev_bar_date=prev_bar.trade_date,
+            detail=(
+                f"{display_sym} ({ex_d.isoformat()}): previous bar {prev_bar.trade_date.isoformat()} != "
+                f"expected prior trading session {prev_expected.isoformat()}"
+            ),
+        )
+    obs_ratio = ex_bars[0].open / prev_bar.close
+    diff_pct = abs(obs_ratio - p_mult) * _HUNDRED / p_mult
+    if diff_pct > factor_tolerance_pct:
+        return FactorVerificationRecord(
+            symbol=display_sym,
+            action_type=act.action_type,
+            ex_date=ex_d,
+            status=FactorVerificationStatus.FACTOR_MISMATCH,
+            expected_factor=_q6(p_mult),
+            observed_ratio=_q6(obs_ratio),
+            prev_bar_date=prev_bar.trade_date,
+            detail=(
+                f"{display_sym} ({ex_d.isoformat()}): {act.action_type.value} factor mismatch "
+                f"parsed={_q4(p_mult)} vs ex_open/prev_close={_q4(obs_ratio)} "
+                f"(diff={_q4(diff_pct)}% > tol={factor_tolerance_pct}%)"
+            ),
+        )
+    return FactorVerificationRecord(
+        symbol=display_sym,
+        action_type=act.action_type,
+        ex_date=ex_d,
+        status=FactorVerificationStatus.VERIFIED,
+        expected_factor=_q6(p_mult),
+        observed_ratio=_q6(obs_ratio),
+        prev_bar_date=prev_bar.trade_date,
+        detail="",
+    )
+
+
 def adjust_prices_strict(
     raw_bars: Sequence[RawBar],
     actions: Sequence[CorporateActionRecord],
@@ -382,6 +557,7 @@ def adjust_prices_strict(
     identity_links: Sequence[SecurityIdentityLink] = (),
     factor_tolerance_pct: Decimal = Decimal("15.0"),
     include_dividends: bool = False,
+    calendar: MarketCalendar | None = None,
 ) -> PriceAdjustmentResult:
     """Adjust raw bars strictly by ISIN+symbol chain with ex-open/prev-close cross-checking."""
     sym_map, isin_map = build_identity_resolver(identity_links)
@@ -457,6 +633,7 @@ def adjust_prices_strict(
 
     excluded: dict[str, str] = {}
     mismatches: list[str] = []
+    verifications: list[FactorVerificationRecord] = []
     adjusted: list[AdjustedBar] = []
 
     for cid, entries in sorted(grouped.items()):
@@ -488,31 +665,41 @@ def adjust_prices_strict(
             if err or p_mult is None:
                 excluded[display_sym] = err
                 review_items.append(f"{display_sym} ({ex_d.isoformat()}): {err}")
+                verifications.append(
+                    FactorVerificationRecord(
+                        symbol=display_sym,
+                        action_type=act.action_type,
+                        ex_date=ex_d,
+                        status=FactorVerificationStatus.UNKNOWN_FACTOR,
+                        detail=err,
+                    )
+                )
                 sym_failed = True
                 break
 
-            # Cross-check parsed split/bonus/rights factor using ex-date open / previous close
-            # (NEVER PrvsClsgPric, per Slice 6 rule #1).
-            if (
-                act.action_type
-                in {CorporateActionType.SPLIT, CorporateActionType.BONUS, CorporateActionType.RIGHTS}
-                and prev_close is not None
-                and prev_close > _ZERO
-                and ex_bars
-                and ex_bars[0].trade_date == ex_d
-                and p_mult > _ZERO
-            ):
-                obs_ratio = ex_bars[0].open / prev_close
-                diff_pct = abs(obs_ratio - p_mult) * _HUNDRED / p_mult
-                if diff_pct > factor_tolerance_pct:
-                    msg = (
-                        f"{display_sym} ({ex_d.isoformat()}): {act.action_type.value} factor mismatch "
-                        f"parsed={_q4(p_mult)} vs ex_open/prev_close={_q4(obs_ratio)} "
-                        f"(diff={_q4(diff_pct)}% > tol={factor_tolerance_pct}%)"
-                    )
-                    excluded[display_sym] = msg
-                    mismatches.append(msg)
-                    review_items.append(msg)
+            # Cross-check parsed split/bonus/rights factor strictly using MarketCalendar +
+            # adjacent previous-session close and ex-date open (NEVER PrvsClsgPric, F2).
+            if act.action_type in {
+                CorporateActionType.SPLIT,
+                CorporateActionType.BONUS,
+                CorporateActionType.RIGHTS,
+            }:
+                ver = _verify_factor_against_bars(
+                    display_sym=display_sym,
+                    act=act,
+                    ex_d=ex_d,
+                    p_mult=p_mult,
+                    prev_bars=prev_bars,
+                    ex_bars=ex_bars,
+                    calendar=calendar,
+                    factor_tolerance_pct=factor_tolerance_pct,
+                )
+                verifications.append(ver)
+                if ver.status != FactorVerificationStatus.VERIFIED:
+                    excluded[display_sym] = ver.detail
+                    review_items.append(ver.detail)
+                    if ver.status == FactorVerificationStatus.FACTOR_MISMATCH:
+                        mismatches.append(ver.detail)
                     sym_failed = True
                     break
 
@@ -551,6 +738,7 @@ def adjust_prices_strict(
         record_date_only_symbols=tuple(sorted(record_date_only_syms)),
         review_required=tuple(review_items),
         adjustment_method=method,
+        factor_verifications=tuple(verifications),
     )
 
 

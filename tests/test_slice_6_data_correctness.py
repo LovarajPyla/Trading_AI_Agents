@@ -102,7 +102,10 @@ def test_p1_regression_split_bonus_rights_and_ex_open_crosscheck() -> None:
         ratio_num=Decimal("10"),
         ratio_den=Decimal("1"),
     )
-    adj_res = adjust_prices_strict(raw_split, [split_act], include_dividends=False)
+    from trading_firm.domain.calendar import MarketCalendar
+
+    cal = MarketCalendar("NSE_EQ", "Asia/Kolkata", "09:15", "15:30", date(2024, 1, 1), date(2027, 12, 31))
+    adj_res = adjust_prices_strict(raw_split, [split_act], include_dividends=False, calendar=cal)
     assert adj_res.adjustment_method == DIVIDENDS_EXCLUDED_METHOD
     assert adj_res.excluded_symbols == {}
 
@@ -130,35 +133,35 @@ def test_p1_regression_split_bonus_rights_and_ex_open_crosscheck() -> None:
         ratio_num=Decimal("2"),  # wrong ratio vs actual 10:1 drop
         ratio_den=Decimal("1"),
     )
-    bad_res = adjust_prices_strict(raw_split, [bad_split], factor_tolerance_pct=Decimal("15.0"))
+    bad_res = adjust_prices_strict(raw_split, [bad_split], factor_tolerance_pct=Decimal("15.0"), calendar=cal)
     assert "SPLITCO" in bad_res.excluded_symbols
     assert len(bad_res.factor_mismatches) == 1
 
     # Rights issue with explicit ratio + subscription price computes exact TERP
     r_bars = [
         RawBar(date(2026, 5, 1), "RTCO", Decimal("100"), Decimal("100"), Decimal("100"), Decimal("100"), 1000, "INE002"),
-        RawBar(date(2026, 5, 2), "RTCO", Decimal("96"), Decimal("97"), Decimal("95"), Decimal("96"), 1200, "INE002"),
+        RawBar(date(2026, 5, 4), "RTCO", Decimal("96"), Decimal("97"), Decimal("95"), Decimal("96"), 1200, "INE002"),
     ]
     # 1 new @ 80 per 4 held => TERP = (100*4 + 80*1)/5 = 96.00 exactly
     rights_ok = CorporateActionRecord(
         symbol="RTCO", isin="INE002", action_type=CorporateActionType.RIGHTS,
-        ex_date=date(2026, 5, 2), ratio_num=Decimal("1"), ratio_den=Decimal("4"), subscription_price=Decimal("80"),
+        ex_date=date(2026, 5, 4), ratio_num=Decimal("1"), ratio_den=Decimal("4"), subscription_price=Decimal("80"),
     )
-    rt_res = adjust_prices_strict(r_bars, [rights_ok])
+    rt_res = adjust_prices_strict(r_bars, [rights_ok], calendar=cal)
     assert rt_res.adjusted_bars[0].close == Decimal("96.0000")
     assert rt_res.excluded_symbols == {}
 
     # Unknown rights / demerger factors are NEVER guessed (rule #4)
     rights_bad = CorporateActionRecord(
         symbol="RTCO", isin="INE002", action_type=CorporateActionType.RIGHTS,
-        ex_date=date(2026, 5, 2), ratio_num=Decimal("1"), ratio_den=Decimal("4"), subscription_price=None,
+        ex_date=date(2026, 5, 4), ratio_num=Decimal("1"), ratio_den=Decimal("4"), subscription_price=None,
     )
     demerger_bad = CorporateActionRecord(
         symbol="RTCO", isin="INE002", action_type=CorporateActionType.DEMERGER,
-        ex_date=date(2026, 5, 2),
+        ex_date=date(2026, 5, 4),
     )
-    assert "RTCO" in adjust_prices_strict(r_bars, [rights_bad]).excluded_symbols
-    assert "RTCO" in adjust_prices_strict(r_bars, [demerger_bad]).excluded_symbols
+    assert "RTCO" in adjust_prices_strict(r_bars, [rights_bad], calendar=cal).excluded_symbols
+    assert "RTCO" in adjust_prices_strict(r_bars, [demerger_bad], calendar=cal).excluded_symbols
 
 
 def test_isin_chaining_record_date_only_and_unexplained_jumps() -> None:
@@ -394,7 +397,10 @@ def test_property_split_adjustment_preserves_pre_ex_returns_and_is_invertible(
         symbol="PCO", isin="INEP", action_type=CorporateActionType.SPLIT,
         ex_date=date(2026, 1, 5), ratio_num=Decimal(ratio_num), ratio_den=Decimal("1"),
     )
-    res = adjust_prices_strict(raw, [act], factor_tolerance_pct=Decimal("20.0"))
+    from trading_firm.domain.calendar import MarketCalendar
+
+    cal = MarketCalendar("NSE_EQ", "Asia/Kolkata", "09:15", "15:30", date(2025, 1, 1), date(2027, 12, 31))
+    res = adjust_prices_strict(raw, [act], factor_tolerance_pct=Decimal("20.0"), calendar=cal)
     assert res.excluded_symbols == {}
     a1, a2, a3 = res.adjusted_bars
     # Pre-ex percentage return equals raw percentage return
@@ -425,6 +431,9 @@ def test_corporate_actions_and_membership_100_branch_edges_and_e2e(tmp_path: Pat
     assert resolve_canonical_isin("INE1", {"INE1": "INE2", "INE2": "INE1"}) == "INE2"
 
     # Public-interface rounding check: 3:1 split produces 6dp adjustment_factor (0.333333)
+    from trading_firm.domain.calendar import MarketCalendar
+
+    cal26 = MarketCalendar("NSE_EQ", "Asia/Kolkata", "09:15", "15:30", date(2025, 1, 1), date(2027, 12, 31))
     tri_bars = [
         RawBar(date(2026, 1, 2), "TRI", Decimal("300"), Decimal("300"), Decimal("300"), Decimal("300"), 100, "INETRI"),
         RawBar(date(2026, 1, 5), "TRI", Decimal("100"), Decimal("100"), Decimal("100"), Decimal("100"), 300, "INETRI"),
@@ -432,6 +441,7 @@ def test_corporate_actions_and_membership_100_branch_edges_and_e2e(tmp_path: Pat
     tri_res = adjust_prices_strict(
         tri_bars,
         [CorporateActionRecord("TRI", CorporateActionType.SPLIT, ex_date=date(2026, 1, 5), isin="INETRI", ratio_num=Decimal("3"), ratio_den=Decimal("1"))],
+        calendar=cal26,
     )
     assert tri_res.adjusted_bars[0].adjustment_factor == Decimal("0.333333")
 
@@ -589,7 +599,10 @@ def test_corporate_actions_and_membership_100_branch_edges_and_e2e(tmp_path: Pat
         RawBar(d, "RELIANCE", Decimal(1000 + i), Decimal(1002 + i), Decimal(999 + i), Decimal(1000 + i), 10000, "INE002")
         for i, d in enumerate(e_days)
     ]
-    ohlcv = [OhlcvBar(b.trade_date, b.symbol, b.open, b.high, b.low, b.close, b.volume) for b in e_raw]
+    ohlcv = [
+        OhlcvBar(b.trade_date, b.symbol, b.open, b.high, b.low, b.close, b.volume, b.isin)
+        for b in e_raw
+    ]
     bench = pd.Series([100.0 + i * 0.1 for i in range(len(e_days))], index=[d.isoformat() for d in e_days])
     prov = DataProvenance(
         "nse_udiff_bhavcopy", "https://nsearchives.nseindia.com/content/cm/", T0,
@@ -607,7 +620,18 @@ def test_corporate_actions_and_membership_100_branch_edges_and_e2e(tmp_path: Pat
         [ActionCoverageRecord("RELIANCE", e_days[0], e_days[-1], 0, "nse_api", T0, "ca_hash_1")],
         file_hash="ca_hash_1", source_name="nse_api", adjustment_method=adj_res.adjustment_method, updated_at=T0,
     )
-    f.data_store.save_adjusted_bars(adj_res.adjusted_bars)
+    from trading_firm.domain.corporate_actions import (
+        compute_actions_inputs_hash,
+        compute_raw_inputs_hash,
+    )
+
+    f.data_store.save_adjusted_bars(
+        adj_res.adjusted_bars,
+        raw_input_hash=compute_raw_inputs_hash(e_raw),
+        actions_input_hash=compute_actions_inputs_hash([]),
+        adjustment_method=adj_res.adjustment_method,
+        updated_at=T0,
+    )
     f.config.strategy.holdout_start = e_days[180]
     rep = f.run_backtest(in_sample_only=True)
     assert rep.corporate_actions_hash == "ca_hash_1"

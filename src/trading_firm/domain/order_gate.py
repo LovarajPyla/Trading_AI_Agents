@@ -113,20 +113,86 @@ class OrderGate:
     def get_fills(self, limit: int = 100) -> list[Fill]:
         return self._broker.get_fills(limit=limit)
 
+    def get_order_status(self, order_id: str) -> object:
+        return self._broker.get_order_status(order_id)
+
     def resolve_unresolved_orders(self) -> list[tuple[str, str]]:
-        """Resolve CLAIMED/UNKNOWN idempotency keys via broker fill lookup (never auto-retry)."""
+        """Resolve unresolved keys strictly via authoritative ``broker.get_order_status``.
+
+        Never releases or auto-retries ``UNKNOWN_EXECUTION`` on missing/ambiguous lookup.
+        """
+        from trading_firm.domain.types import BrokerOrderStatus
+
         now = self._clock.now_utc()
-        known_fills = {f.order_id: f.fill_id for f in self._broker.get_fills(limit=500)}
         outcomes: list[tuple[str, str]] = []
         for key, order_id, _status in self._idempotency.list_unresolved():
-            fill_id = known_fills.get(order_id)
-            if fill_id is not None:
-                self._idempotency.mark_executed(key, fill_id, now)
+            try:
+                lookup = self._broker.get_order_status(order_id)
+            except Exception as exc:  # noqa: BLE001
+                self._idempotency.mark_unknown(key)
+                self._audit.append(
+                    DomainEvent(
+                        event_type="order_recovery_lookup_error",
+                        actor_id="control_layer",
+                        actor_role=ActorRole.CONTROL_LAYER,
+                        payload={"idempotency_key": key, "order_id": order_id, "error": str(exc)},
+                        severity="CRITICAL",
+                    )
+                )
+                outcomes.append((key, "UNKNOWN_EXECUTION"))
+                continue
+            if lookup.status == BrokerOrderStatus.FILLED and lookup.fill is not None:
+                self._idempotency.mark_executed(key, lookup.fill.fill_id, now)
+                self._audit.append(
+                    DomainEvent(
+                        event_type="order_recovered_filled",
+                        actor_id="control_layer",
+                        actor_role=ActorRole.CONTROL_LAYER,
+                        payload={"idempotency_key": key, "order_id": order_id, "fill_id": lookup.fill.fill_id},
+                    )
+                )
                 outcomes.append((key, "EXECUTED"))
+            elif lookup.status == BrokerOrderStatus.REJECTED:
+                self._idempotency.mark_confirmed_rejected(key, lookup.reason or "broker_rejected", now)
+                self._audit.append(
+                    DomainEvent(
+                        event_type="order_recovered_rejected",
+                        actor_id="control_layer",
+                        actor_role=ActorRole.CONTROL_LAYER,
+                        payload={"idempotency_key": key, "order_id": order_id, "reason": lookup.reason},
+                        severity="WARNING",
+                    )
+                )
+                outcomes.append((key, "CONFIRMED_REJECTED"))
             else:
-                self._idempotency.release(key)
-                outcomes.append((key, "RELEASED"))
+                # WORKING, UNAVAILABLE, or NOT_FOUND after submission MUST stay UNKNOWN_EXECUTION (F5).
+                self._idempotency.mark_unknown(key)
+                outcomes.append((key, "UNKNOWN_EXECUTION"))
         return outcomes
+
+    def owner_resolve_unknown(
+        self,
+        owner: AuthenticatedActor,
+        idempotency_key: str,
+        *,
+        confirm_not_filled: bool,
+        note: str,
+    ) -> None:
+        """Explicit owner-authorized resolution of an UNKNOWN_EXECUTION record (audit trail retained)."""
+        now = self._clock.now_utc()
+        ident = self._tokens.verify(owner, PermissionAction.APPROVE_ORDERS, now)
+        if not confirm_not_filled or not note.strip():
+            raise ValueError("confirm_not_filled=True and non-empty note are required")
+        self._idempotency.mark_confirmed_not_submitted(idempotency_key, note.strip(), now)
+        self._audit.append(
+            DomainEvent(
+                event_type="owner_resolved_unknown_order",
+                actor_id=ident.actor_id,
+                actor_role=ident.role,
+                payload={"idempotency_key": idempotency_key, "note": note.strip()},
+                severity="WARNING",
+            )
+        )
 
     def reconcile(self) -> tuple[bool, tuple[str, ...]]:
         snap = self._broker.get_snapshot()
@@ -260,10 +326,11 @@ class OrderGate:
                 res = self.validate(approved, latest_prices=latest_prices)
                 raise OrderRejectedError(res)
 
+        self._idempotency.mark_in_flight(order.idempotency_key, self._clock.now_utc())
         try:
             fill = self._broker.place_order(order)
         except Exception as exc:  # noqa: BLE001
-            # Mark UNKNOWN instead of releasing: ambiguous broker outcomes are NEVER auto-retried.
+            # Mark UNKNOWN_EXECUTION instead of releasing: ambiguous outcomes are NEVER auto-retried.
             self._idempotency.mark_unknown(order.idempotency_key)
             self._ks_trigger.record_execution_error(str(exc))
             raise
@@ -327,7 +394,13 @@ class OrderGate:
                 reason="Owner-confirmed emergency Close All Positions",
             )
             if self._idempotency.try_claim(sell.idempotency_key, sell.order_id, now):
-                fill = self._broker.place_order(sell)
+                self._idempotency.mark_in_flight(sell.idempotency_key, now)
+                try:
+                    fill = self._broker.place_order(sell)
+                except Exception as exc:  # noqa: BLE001
+                    self._idempotency.mark_unknown(sell.idempotency_key)
+                    self._ks_trigger.record_execution_error(str(exc))
+                    raise
                 self._idempotency.mark_executed(sell.idempotency_key, fill.fill_id, now)
                 fills.append(fill)
 

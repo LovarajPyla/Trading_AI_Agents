@@ -30,7 +30,9 @@ from trading_firm.domain.corporate_actions import (
     ActionCoverageRecord,
     CorporateActionRecord,
     CorporateActionType,
+    CoverageEvidenceKind,
     SecurityIdentityLink,
+    compute_receipt_hash,
 )
 from trading_firm.ports.clock import ClockPort
 
@@ -307,6 +309,13 @@ def load_coverage_manifest(path: Path) -> CoverageManifest:
     end_raw = str(raw.get("end_date") or "").strip()
     if not source:
         raise ValueError(f"Coverage manifest {path.name} missing required 'source'")
+    src_low = source.lower()
+    if src_low in {"nse_corporate_actions_api", "provider_receipt"} or "verified_receipt" in src_low:
+        raise ValueError(
+            f"Operator manifest {path.name} cannot claim provider source '{source}'; "
+            "operator manifests are OPERATOR_ASSERTION only (F4). Use verify_provider_receipt_bundle() "
+            "with raw response bytes for PROVIDER_RECEIPT."
+        )
     if not retrieved_raw:
         raise ValueError(f"Coverage manifest {path.name} missing required 'retrieved_at'")
     if not source_hash:
@@ -336,7 +345,7 @@ def build_coverage_from_manifest(
     *,
     csv_hash: str,
 ) -> list[ActionCoverageRecord]:
-    """Emit ActionCoverageRecord entries strictly for symbols attested by ``manifest``."""
+    """Emit OPERATOR_ASSERTION coverage records (never represented as exchange completeness proof)."""
     counts: dict[str, int] = {}
     for act in actions:
         counts[act.symbol.upper()] = counts.get(act.symbol.upper(), 0) + 1
@@ -350,9 +359,91 @@ def build_coverage_from_manifest(
             source=manifest.source,
             retrieved_at=manifest.retrieved_at,
             content_hash=combined_hash,
+            evidence_kind=CoverageEvidenceKind.OPERATOR_ASSERTION,
+            receipt_hash="",
         )
         for sym in manifest.symbols
     ]
+
+
+def verify_provider_receipt_bundle(
+    *,
+    receipt_path: Path,
+    response_path: Path,
+    clock: ClockPort,
+    expected_symbol: str,
+    expected_start: date,
+    expected_end: date,
+) -> ActionCoverageRecord:
+    """Independently verify a provider receipt JSON + raw HTTP response bytes (F4)."""
+    raw_resp = response_path.read_bytes()
+    actual_sha = hashlib.sha256(raw_resp).hexdigest()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict):
+        raise ValueError(f"Provider receipt {receipt_path.name} must be a JSON object")
+    http_status = int(receipt.get("http_status") or 0)
+    if http_status != 200:
+        raise ValueError(f"Provider receipt rejected: http_status={http_status} != 200")
+    declared_sha = str(receipt.get("response_sha256") or "").strip().lower()
+    if not declared_sha or declared_sha != actual_sha:
+        raise ValueError(
+            f"Provider receipt SHA-256 mismatch: receipt={declared_sha!r} != actual={actual_sha!r}"
+        )
+    exp_sym = expected_symbol.strip().upper()
+    symbols = [str(s).strip().upper() for s in (receipt.get("symbols") or []) if str(s).strip()]
+    if exp_sym not in symbols or len(symbols) != 1:
+        raise ValueError(f"Provider receipt symbol mismatch: expected [{exp_sym}], got {symbols}")
+    r_start = date.fromisoformat(str(receipt.get("start_date") or ""))
+    r_end = date.fromisoformat(str(receipt.get("end_date") or ""))
+    if r_start != expected_start or r_end != expected_end:
+        raise ValueError(
+            f"Provider receipt date range mismatch: expected {expected_start}..{expected_end}, got {r_start}..{r_end}"
+        )
+    params = receipt.get("request_params") or {}
+    if not isinstance(params, dict):
+        raise ValueError("Provider receipt request_params must be a JSON object")
+    if (
+        str(params.get("symbol") or "").upper() != exp_sym
+        or str(params.get("from_date") or "") != expected_start.strftime("%d-%m-%Y")
+        or str(params.get("to_date") or "") != expected_end.strftime("%d-%m-%Y")
+    ):
+        raise ValueError("Provider receipt request_params do not match expected symbol/date window")
+    retrieved_at = datetime.fromisoformat(str(receipt.get("retrieved_at") or ""))
+    if retrieved_at > clock.now_utc():
+        raise ValueError(
+            f"Provider receipt retrieved_at {retrieved_at.isoformat()} is in the future"
+        )
+    provider = str(receipt.get("provider") or "").strip()
+    request_url = str(receipt.get("request_url") or "").strip()
+    if not provider or not request_url:
+        raise ValueError("Provider receipt requires non-empty provider and request_url")
+    payload = json.loads(raw_resp.decode("utf-8"))
+    rows = payload if isinstance(payload, list) else []
+    acts, _ = parse_nse_ca_json_rows(
+        rows, source=provider, retrieved_at=retrieved_at, content_hash=actual_sha
+    )
+    receipt_hash = compute_receipt_hash(
+        provider=provider,
+        request_url=request_url,
+        request_params={str(k): str(v) for k, v in params.items()},
+        http_status=http_status,
+        retrieved_at=retrieved_at,
+        symbols=symbols,
+        start_date=r_start,
+        end_date=r_end,
+        response_sha256=actual_sha,
+    )
+    return ActionCoverageRecord(
+        symbol=exp_sym,
+        start_date=r_start,
+        end_date=r_end,
+        row_count=len(acts),
+        source=provider,
+        retrieved_at=retrieved_at,
+        content_hash=actual_sha,
+        evidence_kind=CoverageEvidenceKind.PROVIDER_RECEIPT,
+        receipt_hash=receipt_hash,
+    )
 
 
 class NseCorporateActionsAdapter:
@@ -394,7 +485,7 @@ class NseCorporateActionsAdapter:
         start_date: date,
         end_date: date,
     ) -> tuple[list[CorporateActionRecord], list[ActionCoverageRecord], list[str]]:
-        """Fetch corporate actions per symbol; emit coverage proof even when 0 rows returned."""
+        """Fetch corporate actions per symbol; emit PROVIDER_RECEIPT coverage even when 0 rows returned."""
         headers = {"User-Agent": self._user_agent, "Accept": "application/json"}
         all_actions: list[CorporateActionRecord] = []
         coverages: list[ActionCoverageRecord] = []
@@ -403,6 +494,12 @@ class NseCorporateActionsAdapter:
         t_str = end_date.strftime("%d-%m-%Y")
         for sym in sorted({s.upper() for s in symbols}):
             self._throttle()
+            params = {
+                "index": "equities",
+                "symbol": sym,
+                "from_date": f_str,
+                "to_date": t_str,
+            }
             url = f"{NSE_CA_URL}?index=equities&symbol={sym}&from_date={f_str}&to_date={t_str}"
             resp = self._http_get(url, headers, self._timeout)
             if resp.status_code != 200:
@@ -417,6 +514,17 @@ class NseCorporateActionsAdapter:
             acts, rev = parse_nse_ca_json_rows(
                 rows, source="nse_corporate_actions_api", retrieved_at=now, content_hash=digest
             )
+            receipt_hash = compute_receipt_hash(
+                provider="nse_corporate_actions_api",
+                request_url=url,
+                request_params=params,
+                http_status=resp.status_code,
+                retrieved_at=now,
+                symbols=[sym],
+                start_date=start_date,
+                end_date=end_date,
+                response_sha256=digest,
+            )
             all_actions.extend(acts)
             review.extend(rev)
             coverages.append(
@@ -428,6 +536,8 @@ class NseCorporateActionsAdapter:
                     source="nse_corporate_actions_api",
                     retrieved_at=now,
                     content_hash=digest,
+                    evidence_kind=CoverageEvidenceKind.PROVIDER_RECEIPT,
+                    receipt_hash=receipt_hash,
                 )
             )
         return all_actions, coverages, review

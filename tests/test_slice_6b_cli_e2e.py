@@ -73,9 +73,10 @@ def _setup_workspace(tmp_path: Path) -> Path:
                 )
             (root / "config" / name).write_text(text, encoding="utf-8")
     cal_src = PROJECT_ROOT / "config" / "calendars" / "nse_eq.yaml"
-    (root / "config" / "calendars" / "nse_eq.yaml").write_text(
-        cal_src.read_text(encoding="utf-8"), encoding="utf-8"
+    cal_text = cal_src.read_text(encoding="utf-8").replace(
+        'coverage_start: "2026-01-01"', 'coverage_start: "2024-01-01"'
     )
+    (root / "config" / "calendars" / "nse_eq.yaml").write_text(cal_text, encoding="utf-8")
     return root
 
 
@@ -94,7 +95,7 @@ def _write_manifest(
     symbols: list[str],
     start: date,
     end: date,
-    source: str = "nse_corporate_actions_api",
+    source: str = "operator_csv:manual_review",
     retrieved_at: str = "2026-12-31T10:00:00+00:00",
     source_hash: str = "abc123manifest",
 ) -> Path:

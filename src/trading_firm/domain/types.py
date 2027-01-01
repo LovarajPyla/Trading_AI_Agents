@@ -115,6 +115,26 @@ class InstrumentType(StrEnum):
     OPTIONS = "OPTIONS"
 
 
+class BrokerOrderStatus(StrEnum):
+    """Authoritative order-status lookup result returned by BrokerPort (F5)."""
+
+    FILLED = "FILLED"
+    WORKING = "WORKING"
+    REJECTED = "REJECTED"
+    NOT_FOUND = "NOT_FOUND"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+@dataclass(frozen=True)
+class BrokerOrderLookupResult:
+    """Result of querying a broker directly by order_id (no capped fill window)."""
+
+    order_id: str
+    status: BrokerOrderStatus
+    fill: Fill | None = None
+    reason: str = ""
+
+
 class AutoTripAction(StrEnum):
     REJECT_ONLY = "REJECT_ONLY"
     HALT_BUYS = "HALT_BUYS"

@@ -14,7 +14,6 @@ from trading_firm.adapters.market_profile_yaml import load_market_profile
 from trading_firm.agents.ceo import CEOAgent
 from trading_firm.agents.control_view import (
     parse_signed_approval,
-    to_decimal_prices,
     to_domain_order,
     to_schema_check_result,
     to_schema_fill,
@@ -37,6 +36,8 @@ from trading_firm.domain.calendar import (
     check_eod_freshness,
 )
 from trading_firm.domain.corporate_actions import (
+    DIVIDENDS_EXCLUDED_METHOD,
+    TOTAL_RETURN_METHOD,
     CorporateActionCoverageError,
     CorporateActionDataError,
     assert_action_coverage,
@@ -238,11 +239,11 @@ class TradingFirm:
         return to_schema_kill_state(st)
 
     def owner_close_all_positions(self, confirmation: str) -> list[FillReport]:
-        _, latest_prices = self.data_store.get_latest_prices()
+        _, latest_prices = self.data_store.get_latest_prices_decimal()
         fills = self.order_gate.close_all_positions(
             self._owner_handle.actor,
             confirmation,
-            latest_prices=to_decimal_prices(latest_prices),
+            latest_prices=latest_prices,
         )
         return [to_schema_fill(f) for f in fills]
 
@@ -344,8 +345,7 @@ class TradingFirm:
         self.control_plane.reconciliation.set_expected_positions(expected)
         self.order_gate.reconcile()
 
-        _, latest_prices = self.data_store.get_latest_prices()
-        dec_prices = to_decimal_prices(latest_prices)
+        _, dec_prices = self.data_store.get_latest_prices_decimal()
         gate_check = self.order_gate.validate(approved, latest_prices=dec_prices)
         if not gate_check.allowed:
             return self.approvals.mark_execution_outcome(
@@ -354,6 +354,7 @@ class TradingFirm:
                 gate_result=to_schema_check_result(gate_check),
                 note="; ".join(gate_check.reasons),
             )
+        self.approvals.mark_execution_outcome(approval_id, status="IN_FLIGHT", gate_result=to_schema_check_result(gate_check))
         try:
             fill = self.order_gate.execute(approved, latest_prices=dec_prices)
         except OrderRejectedError as exc:
@@ -363,6 +364,14 @@ class TradingFirm:
                 gate_result=to_schema_check_result(exc.result),
                 note="; ".join(exc.result.reasons),
             )
+        except Exception as exc:
+            self.approvals.mark_execution_outcome(
+                approval_id,
+                status="UNKNOWN_EXECUTION",
+                gate_result=to_schema_check_result(gate_check),
+                note=f"Uncertain execution outcome (requires broker lookup, never auto-retry): {exc}",
+            )
+            raise
         schema_fill = to_schema_fill(fill)
         return self.approvals.mark_execution_outcome(
             approval_id,
@@ -371,6 +380,54 @@ class TradingFirm:
             fill=schema_fill,
             note=note or f"Filled {schema_fill.quantity} @ INR {schema_fill.fill_price:,.2f}",
         )
+
+    def recover_pending_approvals(self) -> dict[str, str]:
+        """Synchronize IN_FLIGHT / UNKNOWN_EXECUTION / APPROVED approvals with broker truth (F5)."""
+        from trading_firm.domain.types import BrokerOrderStatus
+
+        outcomes = dict(self.order_gate.resolve_unresolved_orders())
+        for key, order_id, approval_id, status in self.control_plane.idempotency.list_approval_links():
+            if not approval_id:
+                continue
+            item = self.approvals.get(approval_id)
+            if item is None or item.status in ("EXECUTED", "BLOCKED", "REJECTED", "EXPIRED"):
+                continue
+            if status == "EXECUTED":
+                lookup = self.control_plane.order_gate.get_order_status(order_id)
+                fill_obj = getattr(lookup, "fill", None)
+                schema_fill = to_schema_fill(fill_obj) if fill_obj is not None else None
+                self.approvals.mark_execution_outcome(
+                    approval_id,
+                    status="EXECUTED",
+                    fill=schema_fill,
+                    note=f"Recovered confirmed fill for {order_id}",
+                )
+                outcomes[key] = "EXECUTED"
+            elif status == "CONFIRMED_REJECTED":
+                self.approvals.mark_execution_outcome(
+                    approval_id,
+                    status="BLOCKED",
+                    note=f"Recovered confirmed broker rejection for {order_id}",
+                )
+                outcomes[key] = "CONFIRMED_REJECTED"
+            elif status in ("UNKNOWN_EXECUTION", "IN_FLIGHT", "CLAIMED"):
+                lookup = self.control_plane.order_gate.get_order_status(order_id)
+                if getattr(lookup, "status", None) == BrokerOrderStatus.FILLED and getattr(lookup, "fill", None) is not None:
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="EXECUTED",
+                        fill=to_schema_fill(lookup.fill),  # type: ignore[attr-defined]
+                        note=f"Recovered confirmed fill for {order_id}",
+                    )
+                    outcomes[key] = "EXECUTED"
+                else:
+                    self.approvals.mark_execution_outcome(
+                        approval_id,
+                        status="UNKNOWN_EXECUTION",
+                        note=f"Uncertain execution for {order_id}; awaiting authoritative broker evidence",
+                    )
+                    outcomes[key] = "UNKNOWN_EXECUTION"
+        return outcomes
 
     # ---- Full Firm Operations ----
 
@@ -409,17 +466,26 @@ class TradingFirm:
         )
 
     def _in_sample_snapshot_hash(self, guard: HoldoutGuard) -> str:
-        is_close = self.data_store.get_close_matrix(holdout_guard=guard)
-        is_bench = self.data_store.get_benchmark(holdout_guard=guard)
+        is_raw = self.data_store.get_raw_ohlcv_bars(holdout_guard=guard)
+        is_bench = self.data_store.get_benchmark_decimal(holdout_guard=guard)
         mem = self.data_store.get_membership_df()
+        dates = sorted({b.trade_date.isoformat() for b in is_raw})
+        cols = sorted({b.symbol for b in is_raw})
+        tail_date = dates[-1] if dates else ""
+        tail_px = (
+            {b.symbol: str(b.close) for b in is_raw if b.trade_date.isoformat() == tail_date}
+            if tail_date
+            else {}
+        )
+        bench_keys = list(is_bench.keys())
         return compute_checksum(
             {
                 "holdout_cutoff": guard.in_sample_cutoff_iso(),
-                "close_dates": [str(d) for d in is_close.index.tolist()],
-                "close_cols": [str(c) for c in is_close.columns.tolist()],
-                "close_tail": is_close.iloc[-1].to_dict() if not is_close.empty else {},
-                "bench_len": int(len(is_bench)),
-                "bench_tail": float(is_bench.iloc[-1]) if not is_bench.empty else 0.0,
+                "close_dates": dates,
+                "close_cols": cols,
+                "close_tail": tail_px,
+                "bench_len": len(is_bench),
+                "bench_tail": str(is_bench[bench_keys[-1]]) if bench_keys else "0",
                 "membership_rows": int(len(mem)),
             }
         )
@@ -453,14 +519,13 @@ class TradingFirm:
         ensure_non_synthetic(prov, context=context)
         if prov is not None:
             enforce_non_unofficial_primary(prov, context=context)
-        raw_df = self.data_store.get_close_matrix()
-        if raw_df.empty:
+        bounds = self.data_store.get_raw_date_bounds()
+        if bounds is None:
             raise RuntimeError(
                 "No market data loaded. Import real EOD data first via "
                 "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
             )
-        start_d = date.fromisoformat(str(raw_df.index[0]))
-        end_d = date.fromisoformat(str(raw_df.index[-1]))
+        start_d, end_d = bounds
         verified = self.data_store.get_verified_membership()
         validate_membership_coverage(verified, start_d, end_d, require_pdf_hash=True)
         surv = self.data_store.survivorship_report()
@@ -471,7 +536,16 @@ class TradingFirm:
         )
         # F5: require corporate-action coverage strictly for PIT index members over [start_d, end_d].
         member_syms = self.data_store.get_members_in_range(start_d, end_d)
-        assert_action_coverage(member_syms, start_d, end_d, self.data_store.get_action_coverage())
+        require_receipt = (
+            self.config.strategy.require_provider_receipt or self.config.firm.mode == "live"
+        )
+        assert_action_coverage(
+            member_syms,
+            start_d,
+            end_d,
+            self.data_store.get_action_coverage(),
+            require_provider_receipt=require_receipt,
+        )
 
         # F3: adjusted_prices must be non-empty, match raw last date, and match both input hashes.
         adj_bars = self.data_store.get_adjusted_bars()
@@ -486,18 +560,37 @@ class TradingFirm:
                 f"raw last date {end_d.isoformat()}. Recompute adjusted_prices before {context}."
             )
         adj_meta = self.data_store.get_adjusted_prices_meta()
-        if adj_meta is not None:
-            raw_bars = self.data_store.get_raw_ohlcv_bars()
-            actions = self.data_store.get_corporate_actions()
-            expected_raw_hash = compute_raw_inputs_hash(raw_bars)
-            expected_act_hash = compute_actions_inputs_hash(actions)
-            if (
-                str(adj_meta.get("raw_input_hash") or "") != expected_raw_hash
-                or str(adj_meta.get("actions_input_hash") or "") != expected_act_hash
-            ):
-                raise CorporateActionCoverageError(
-                    "Adjusted prices input hash mismatch (stale derived view relative to raw bars or actions)."
-                )
+        if adj_meta is None:
+            raise CorporateActionCoverageError(
+                f"Refusing {context}: adjusted_prices_meta metadata missing; recompute adjusted prices."
+            )
+        raw_hash_meta = str(adj_meta.get("raw_input_hash") or "").strip()
+        act_hash_meta = str(adj_meta.get("actions_input_hash") or "").strip()
+        adj_method_meta = str(adj_meta.get("adjustment_method") or "").strip()
+        if not raw_hash_meta or not act_hash_meta or not adj_method_meta:
+            raise CorporateActionCoverageError(
+                f"Refusing {context}: adjusted_prices_meta contains blank hash or adjustment_method metadata."
+            )
+        raw_bars = self.data_store.get_raw_ohlcv_bars()
+        actions = self.data_store.get_corporate_actions()
+        expected_raw_hash = compute_raw_inputs_hash(raw_bars)
+        expected_act_hash = compute_actions_inputs_hash(actions)
+        if raw_hash_meta != expected_raw_hash or act_hash_meta != expected_act_hash:
+            raise CorporateActionCoverageError(
+                "Adjusted prices input hash mismatch (stale derived view relative to raw bars or actions)."
+            )
+        expected_method = (
+            DIVIDENDS_EXCLUDED_METHOD
+            if self.config.strategy.dividend_adjustment == "excluded"
+            else TOTAL_RETURN_METHOD
+        )
+        ca_meta = self.data_store.get_corporate_actions_meta()
+        ca_method = str(ca_meta.get("adjustment_method") or "").strip() if ca_meta else ""
+        if adj_method_meta != expected_method or (ca_method and adj_method_meta != ca_method):
+            raise CorporateActionCoverageError(
+                f"Refusing {context}: adjustment_method mismatch "
+                f"(meta='{adj_method_meta}', expected='{expected_method}', ca_meta='{ca_method}')."
+            )
 
         # F2: recompute unexplained jumps on adjusted bars for index members and require signed waiver.
         member_set = set(member_syms)
@@ -947,7 +1040,7 @@ class TradingFirm:
 
         # True timestamp of the market price bar actually used (NEVER now_utc!) — B1
         bar_data_timestamp = self.calendar.session_close_utc(latest_bar_day)
-        dec_prices = to_decimal_prices(latest_prices)
+        _, dec_prices = self.data_store.get_latest_prices_decimal()
         announcements = self.data_store.get_announcements()
         data_summary = self.data_store.summary()
 
@@ -1372,9 +1465,9 @@ class TradingFirm:
         return result
 
     def get_status(self) -> dict[str, Any]:
-        _, latest_prices = self.data_store.get_latest_prices()
+        _, latest_prices = self.data_store.get_latest_prices_decimal()
         portfolio: PortfolioSnapshot = to_schema_snapshot(
-            self.order_gate.get_snapshot(to_decimal_prices(latest_prices))
+            self.order_gate.get_snapshot(latest_prices)
         )
         integrity = self.audit_log.verify_integrity()
         return {

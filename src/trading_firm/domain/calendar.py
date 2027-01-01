@@ -86,6 +86,13 @@ class MarketCalendar:
             candidate -= timedelta(days=1)
         return candidate
 
+    def previous_trading_day(self, day: date) -> date:
+        """Return the immediately preceding trading session strictly before ``day``."""
+        candidate = day - timedelta(days=1)
+        while not self.is_trading_day(candidate):
+            candidate -= timedelta(days=1)
+        return candidate
+
     def next_session_open(self, now_utc: datetime) -> datetime:
         local_now = now_utc.astimezone(self._tz())
         candidate = local_now.date()

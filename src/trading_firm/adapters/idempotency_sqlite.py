@@ -41,6 +41,14 @@ class SqliteIdempotencyStore:
                 )
                 """
             )
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(order_idempotency)").fetchall()
+            }
+            for col in ("approval_id", "updated_at", "last_error", "broker_status"):
+                if col not in cols:
+                    conn.execute(
+                        f"ALTER TABLE order_idempotency ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+                    )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
@@ -55,13 +63,14 @@ class SqliteIdempotencyStore:
         return row is not None
 
     def try_claim(self, key: str, order_id: str, claimed_at: datetime) -> bool:
+        ts = claimed_at.isoformat()
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO order_idempotency (idempotency_key, order_id, status, claimed_at)
-                VALUES (?, ?, 'CLAIMED', ?)
+                INSERT OR IGNORE INTO order_idempotency (idempotency_key, order_id, status, claimed_at, updated_at)
+                VALUES (?, ?, 'CLAIMED', ?, ?)
                 """,
-                (key, order_id, claimed_at.isoformat()),
+                (key, order_id, ts, ts),
             )
             return (cur.rowcount or 0) == 1
 
@@ -81,10 +90,11 @@ class SqliteIdempotencyStore:
             try:
                 cur_idem = conn.execute(
                     """
-                    INSERT OR IGNORE INTO order_idempotency (idempotency_key, order_id, status, claimed_at)
-                    VALUES (?, ?, 'CLAIMED', ?)
+                    INSERT OR IGNORE INTO order_idempotency (
+                        idempotency_key, order_id, status, claimed_at, approval_id, updated_at
+                    ) VALUES (?, ?, 'CLAIMED', ?, ?, ?)
                     """,
-                    (idempotency_key, order_id, ts),
+                    (idempotency_key, order_id, ts, approval_id or "", ts),
                 )
                 if (cur_idem.rowcount or 0) != 1:
                     conn.execute("ROLLBACK")
@@ -106,38 +116,90 @@ class SqliteIdempotencyStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def mark_executed(self, key: str, fill_id: str, executed_at: datetime) -> None:
+    def mark_in_flight(self, key: str, at: datetime) -> None:
+        """Transition CLAIMED -> IN_FLIGHT immediately before broker submission."""
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 UPDATE order_idempotency
-                SET status = 'EXECUTED', fill_id = ?, executed_at = ?
+                SET status = 'IN_FLIGHT', updated_at = ?
+                WHERE idempotency_key = ? AND status = 'CLAIMED'
+                """,
+                (at.isoformat(), key),
+            )
+
+    def mark_executed(self, key: str, fill_id: str, executed_at: datetime) -> None:
+        ts = executed_at.isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE order_idempotency
+                SET status = 'EXECUTED', fill_id = ?, executed_at = ?, updated_at = ?, broker_status = 'FILLED'
                 WHERE idempotency_key = ?
                 """,
-                (fill_id, executed_at.isoformat(), key),
+                (fill_id, ts, ts, key),
             )
 
     def mark_unknown(self, key: str) -> None:
-        """Mark ambiguous broker outcome UNKNOWN so it is resolved by lookup, never auto-retried."""
+        """Mark ambiguous broker outcome UNKNOWN_EXECUTION (never auto-released or auto-retried)."""
         with self._lock, self._connect() as conn:
             conn.execute(
-                "UPDATE order_idempotency SET status = 'UNKNOWN' WHERE idempotency_key = ? AND status = 'CLAIMED'",
+                """
+                UPDATE order_idempotency
+                SET status = 'UNKNOWN_EXECUTION'
+                WHERE idempotency_key = ? AND status IN ('CLAIMED', 'IN_FLIGHT', 'UNKNOWN')
+                """,
                 (key,),
             )
 
-    def release(self, key: str) -> None:
+    def mark_confirmed_rejected(self, key: str, reason: str, at: datetime) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
-                "DELETE FROM order_idempotency WHERE idempotency_key = ? AND status IN ('CLAIMED', 'UNKNOWN')",
+                """
+                UPDATE order_idempotency
+                SET status = 'CONFIRMED_REJECTED', last_error = ?, broker_status = 'REJECTED', updated_at = ?
+                WHERE idempotency_key = ?
+                """,
+                (reason, at.isoformat(), key),
+            )
+
+    def mark_confirmed_not_submitted(self, key: str, reason: str, at: datetime) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE order_idempotency
+                SET status = 'CONFIRMED_NOT_SUBMITTED', last_error = ?, broker_status = 'NOT_FOUND', updated_at = ?
+                WHERE idempotency_key = ?
+                """,
+                (reason, at.isoformat(), key),
+            )
+
+    def release(self, key: str) -> None:
+        """Release ONLY pre-submission CLAIMED rows (never UNKNOWN_EXECUTION/IN_FLIGHT)."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM order_idempotency WHERE idempotency_key = ? AND status = 'CLAIMED'",
                 (key,),
             )
 
     def list_unresolved(self) -> list[tuple[str, str, str]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT idempotency_key, order_id, status FROM order_idempotency WHERE status IN ('CLAIMED', 'UNKNOWN')"
+                """
+                SELECT idempotency_key, order_id, status
+                FROM order_idempotency
+                WHERE status IN ('CLAIMED', 'IN_FLIGHT', 'UNKNOWN', 'UNKNOWN_EXECUTION')
+                """
             ).fetchall()
         return [(str(r[0]), str(r[1]), str(r[2])) for r in rows]
+
+    def list_approval_links(self) -> list[tuple[str, str, str, str]]:
+        """Return (idempotency_key, order_id, approval_id, status) for recovery sync."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT idempotency_key, order_id, approval_id, status FROM order_idempotency"
+            ).fetchall()
+        return [(str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows]
 
 
 class SqliteUsedApprovalStore:
@@ -203,6 +265,11 @@ class InMemoryIdempotencyStore:
             self._items[key] = (order_id, "CLAIMED")
             return True
 
+    def mark_in_flight(self, key: str, at: datetime) -> None:
+        with self._lock:
+            if key in self._items and self._items[key][1] == "CLAIMED":
+                self._items[key] = (self._items[key][0], "IN_FLIGHT")
+
     def mark_executed(self, key: str, fill_id: str, executed_at: datetime) -> None:
         with self._lock:
             order_id = self._items.get(key, ("", ""))[0]
@@ -210,12 +277,22 @@ class InMemoryIdempotencyStore:
 
     def mark_unknown(self, key: str) -> None:
         with self._lock:
-            if key in self._items and self._items[key][1] == "CLAIMED":
-                self._items[key] = (self._items[key][0], "UNKNOWN")
+            if key in self._items and self._items[key][1] in ("CLAIMED", "IN_FLIGHT", "UNKNOWN"):
+                self._items[key] = (self._items[key][0], "UNKNOWN_EXECUTION")
+
+    def mark_confirmed_rejected(self, key: str, reason: str, at: datetime) -> None:
+        with self._lock:
+            order_id = self._items.get(key, ("", ""))[0]
+            self._items[key] = (order_id, "CONFIRMED_REJECTED")
+
+    def mark_confirmed_not_submitted(self, key: str, reason: str, at: datetime) -> None:
+        with self._lock:
+            order_id = self._items.get(key, ("", ""))[0]
+            self._items[key] = (order_id, "CONFIRMED_NOT_SUBMITTED")
 
     def release(self, key: str) -> None:
         with self._lock:
-            if key in self._items and self._items[key][1] in ("CLAIMED", "UNKNOWN"):
+            if key in self._items and self._items[key][1] == "CLAIMED":
                 del self._items[key]
 
     def list_unresolved(self) -> list[tuple[str, str, str]]:
@@ -223,7 +300,7 @@ class InMemoryIdempotencyStore:
             return [
                 (k, oid, st)
                 for k, (oid, st) in self._items.items()
-                if st in ("CLAIMED", "UNKNOWN")
+                if st in ("CLAIMED", "IN_FLIGHT", "UNKNOWN", "UNKNOWN_EXECUTION")
             ]
 
 

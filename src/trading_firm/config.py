@@ -85,6 +85,7 @@ class StrategyConfig(BaseModel):
     max_survivorship_missing_pct: Decimal = Decimal("2.0")
     ca_factor_tolerance_pct: Decimal = Decimal("15.0")
     dividend_adjustment: Literal["excluded"] = "excluded"
+    require_provider_receipt: bool = False
 
 
 class CostModelConfig(BaseModel):

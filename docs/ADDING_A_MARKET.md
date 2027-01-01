@@ -21,5 +21,11 @@ The firm uses a hexagonal `MarketProfile` abstraction (`domain/market_profile.py
    - `IndexConstituentsPort` providing point-in-time intervals (never today's constituents for past dates).
 5. **Broker & Reconciliation Adapters**
    - Implement `BrokerPort` and `ReconciliationPort` for the new exchange/broker (paper adapter first; live requires owner go-live checklist).
-6. **Contract Tests**
+6. **Corporate-Action & Membership Proofs (Slice 6)**
+   - Store per-symbol corporate-action fetch coverage (`ActionCoverageRecord`), never assume zero rows means clean history.
+   - Cross-check split/bonus/rights factors against `ex-date open / previous close` and refuse unverified rights/demerger ratios.
+   - Chain security renames by both symbol and exchange security ID (e.g., ISIN).
+   - Provide reviewed, content-hashed PIT membership intervals with source announcement hash per interval; enforce survivorship ceiling (default `2.0%`).
+   - Keep unofficial secondary sources strictly flagged `is_official=False` (`enforce_non_unofficial_primary`).
+7. **Contract Tests**
    - Add the new profile to `test_multi_market_profiles_*` ensuring `validate_market_profile()` and `load_market_calendar()` pass with matching `market_id` and `timezone`.

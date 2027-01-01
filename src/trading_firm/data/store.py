@@ -11,6 +11,7 @@ from typing import Any
 import pandas as pd
 
 from trading_firm.data.sample_data import generate_sample_market_data
+from trading_firm.domain.holdout import HoldoutGuard
 
 
 class MarketDataStore:
@@ -146,12 +147,23 @@ class MarketDataStore:
                     ],
                 )
 
-    def get_close_matrix(self) -> pd.DataFrame:
+    def get_close_matrix(self, *, holdout_guard: HoldoutGuard | None = None) -> pd.DataFrame:
         with self._connect() as conn:
-            df = pd.read_sql_query("SELECT date, symbol, close FROM prices ORDER BY date, symbol", conn)
+            if holdout_guard is not None:
+                cutoff = holdout_guard.in_sample_cutoff_iso()
+                df = pd.read_sql_query(
+                    "SELECT date, symbol, close FROM prices WHERE date < ? ORDER BY date, symbol",
+                    conn,
+                    params=(cutoff,),
+                )
+            else:
+                df = pd.read_sql_query("SELECT date, symbol, close FROM prices ORDER BY date, symbol", conn)
         if df.empty:
             return pd.DataFrame()
-        return df.pivot(index="date", columns="symbol", values="close").sort_index()
+        piv = df.pivot(index="date", columns="symbol", values="close").sort_index()
+        if holdout_guard is not None:
+            holdout_guard.assert_in_sample_dates(piv.index.tolist())
+        return piv
 
     def get_membership_df(self) -> pd.DataFrame:
         with self._connect() as conn:
@@ -159,17 +171,35 @@ class MarketDataStore:
                 "SELECT symbol, start_date, end_date, sector FROM index_membership ORDER BY symbol", conn
             )
 
-    def get_benchmark(self) -> pd.Series:
+    def get_benchmark(self, *, holdout_guard: HoldoutGuard | None = None) -> pd.Series:
         with self._connect() as conn:
-            df = pd.read_sql_query("SELECT date, close FROM benchmark ORDER BY date", conn)
+            if holdout_guard is not None:
+                cutoff = holdout_guard.in_sample_cutoff_iso()
+                df = pd.read_sql_query(
+                    "SELECT date, close FROM benchmark WHERE date < ? ORDER BY date",
+                    conn,
+                    params=(cutoff,),
+                )
+            else:
+                df = pd.read_sql_query("SELECT date, close FROM benchmark ORDER BY date", conn)
         if df.empty:
             return pd.Series(dtype=float)
-        return pd.Series(df["close"].to_numpy(dtype=float), index=df["date"].tolist(), name="NIFTY100_IDX")
+        ser = pd.Series(df["close"].to_numpy(dtype=float), index=df["date"].tolist(), name="NIFTY100_IDX")
+        if holdout_guard is not None:
+            holdout_guard.assert_in_sample_dates(ser.index.tolist())
+        return ser
 
-    def get_announcements(self) -> list[dict[str, Any]]:
+    def get_announcements(self, *, holdout_guard: HoldoutGuard | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM announcements ORDER BY date DESC, id ASC").fetchall()
-        return [
+            if holdout_guard is not None:
+                cutoff = holdout_guard.in_sample_cutoff_iso()
+                rows = conn.execute(
+                    "SELECT * FROM announcements WHERE date < ? ORDER BY date DESC, id ASC",
+                    (cutoff,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM announcements ORDER BY date DESC, id ASC").fetchall()
+        items = [
             {
                 "id": r["id"],
                 "symbol": r["symbol"],
@@ -182,6 +212,9 @@ class MarketDataStore:
             }
             for r in rows
         ]
+        if holdout_guard is not None:
+            holdout_guard.assert_in_sample_dates([str(i["date"]) for i in items])
+        return items
 
     def get_known_symbols(self) -> set[str]:
         with self._connect() as conn:

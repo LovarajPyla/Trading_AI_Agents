@@ -35,6 +35,15 @@ from trading_firm.domain.calendar import (
     MarketCalendar,
     check_eod_freshness,
 )
+from trading_firm.domain.holdout import (
+    HoldoutAlreadyUsedError,
+    HoldoutGuard,
+    HoldoutStatus,
+    build_holdout_split,
+    build_strategy_version,
+    compute_checksum,
+    compute_code_hash_from_sources,
+)
 from trading_firm.domain.kill_switch import KillSwitchTrippedError
 from trading_firm.domain.order_gate import OrderRejectedError
 from trading_firm.domain.types import (
@@ -43,6 +52,12 @@ from trading_firm.domain.types import (
     AutoTripRuleId,
     DomainEvent,
     PermissionAction,
+)
+from trading_firm.domain.veto import (
+    EMPTY_VETO_PROVIDER,
+    PointInTimeVetoProvider,
+    VetoEvent,
+    VetoProvider,
 )
 from trading_firm.models.schemas import (
     ActorType,
@@ -326,24 +341,167 @@ class TradingFirm:
 
     # ---- Full Firm Operations ----
 
+    def _strategy_code_hash(self) -> str:
+        pkg_root = Path(__file__).resolve().parents[1]
+        targets = (
+            "strategy/momentum.py",
+            "strategy/regime.py",
+            "strategy/backtester.py",
+            "domain/veto.py",
+        )
+        named_sources = [(rel, (pkg_root / rel).read_bytes()) for rel in targets]
+        return compute_code_hash_from_sources(named_sources)
+
+    def _build_veto_provider(
+        self, announcements: list[dict[str, Any]]
+    ) -> PointInTimeVetoProvider:
+        events: list[VetoEvent] = []
+        for ann in announcements:
+            if not ann.get("veto"):
+                continue
+            raw_date = ann.get("published_at") or ann.get("date")
+            if not raw_date:
+                continue
+            events.append(
+                VetoEvent(
+                    symbol=str(ann["symbol"]),
+                    published_at=date.fromisoformat(str(raw_date)),
+                    reason=str(ann.get("reason") or ann.get("event_type") or "adverse_sentiment_veto"),
+                )
+            )
+        return PointInTimeVetoProvider(
+            events,
+            lag_days=self.config.strategy.veto_lag_days,
+            expiry_days=self.config.strategy.veto_expiry_days,
+        )
+
+    def _in_sample_snapshot_hash(self, guard: HoldoutGuard) -> str:
+        is_close = self.data_store.get_close_matrix(holdout_guard=guard)
+        is_bench = self.data_store.get_benchmark(holdout_guard=guard)
+        mem = self.data_store.get_membership_df()
+        return compute_checksum(
+            {
+                "holdout_cutoff": guard.in_sample_cutoff_iso(),
+                "close_dates": [str(d) for d in is_close.index.tolist()],
+                "close_cols": [str(c) for c in is_close.columns.tolist()],
+                "close_tail": is_close.iloc[-1].to_dict() if not is_close.empty else {},
+                "bench_len": int(len(is_bench)),
+                "bench_tail": float(is_bench.iloc[-1]) if not is_bench.empty else 0.0,
+                "membership_rows": int(len(mem)),
+            }
+        )
+
     def run_backtest(
         self,
         *,
-        veto_symbols: set[str] | None = None,
+        veto_provider: VetoProvider | None = None,
         in_sample_only: bool = False,
     ) -> BacktestReport:
         from trading_firm.adapters.holdout_sqlite import SqliteHoldoutRegistry
-        from trading_firm.domain.holdout import build_holdout_split, build_strategy_version
 
         clk = self.control_plane.clock
+        schedules = self.config.to_domain_cost_schedules()
+        split = build_holdout_split(self.config.strategy.holdout_start)
+        guard = HoldoutGuard(split)
+        registry = SqliteHoldoutRegistry(db_path=self.config.db_file, clock=clk)
+        code_hash = self._strategy_code_hash()
+        in_sample_hash = self._in_sample_snapshot_hash(guard)
+
+        if in_sample_only:
+            # Physically exclude holdout dates inside the SQLite data access layer (F5).
+            is_close = self.data_store.get_close_matrix(holdout_guard=guard)
+            membership_df = self.data_store.get_membership_df()
+            is_bench = self.data_store.get_benchmark(holdout_guard=guard)
+            if veto_provider is None:
+                is_ann = self.data_store.get_announcements(holdout_guard=guard)
+                provider: VetoProvider = (
+                    self._build_veto_provider(is_ann)
+                    if self.config.strategy.enable_ai_veto
+                    else EMPTY_VETO_PROVIDER
+                )
+            else:
+                provider = veto_provider
+            report = run_backtest_suite(
+                is_close,
+                membership_df,
+                is_bench,
+                self.config.strategy,
+                self.config.costs,
+                initial_capital_inr=self.config.to_decimal_capital(),
+                max_position_pct=self.config.risk_limits.max_position_pct,
+                veto_provider=provider,
+                cost_schedules=schedules,
+                holdout_start=self.config.strategy.holdout_start,
+                in_sample_only=True,
+                clock=clk,
+            )
+            status = registry.lineage_status(self.config.strategy.name, split.config_hash)
+            report.holdout_status = status.value
+            report.holdout_contaminated = status == HoldoutStatus.BURNED_LINEAGE
+            report.code_hash = code_hash
+            report.data_snapshot_hash = in_sample_hash
+            self.last_backtest = report
+            self._save_snapshot("last_backtest", report.model_dump_json())
+            return report
+
+        # Preventive holdout check BEFORE reading any holdout rows (F5).
+        ver = build_strategy_version(
+            lineage_family_id=self.config.strategy.name,
+            code_hash=code_hash,
+            params=self.config.strategy.model_dump(mode="json"),
+            data_snapshot_hash=in_sample_hash,
+            holdout_split=split,
+        )
+        existing = registry.get_evaluation(ver.strategy_version_hash)
+        if existing is not None and "sealed_report" in existing.result:
+            sealed = BacktestReport.model_validate(existing.result["sealed_report"])
+            sealed.holdout_status = existing.status.value
+            sealed.holdout_contaminated = existing.contaminated
+            sealed.holdout_reused_from_seal = True
+            sealed.evaluated_at = existing.evaluated_at.isoformat()
+            self.last_backtest = sealed
+            self._save_snapshot("last_backtest", sealed.model_dump_json())
+            return sealed
+
+        prior_lineage = registry.latest_for_lineage(ver.lineage_family_id, split.config_hash)
+        if prior_lineage is not None:
+            self.audit_log.append(
+                DomainEvent(
+                    event_type="holdout_refused_burned_lineage",
+                    actor_id="backtest_dept",
+                    actor_role=ActorRole.BACKTEST_DEPT,
+                    payload={
+                        "lineage_family_id": ver.lineage_family_id,
+                        "holdout_split_hash": split.config_hash,
+                        "prior_version_hash": prior_lineage.strategy_version_hash,
+                        "requested_version_hash": ver.strategy_version_hash,
+                        "prior_evaluated_at": prior_lineage.evaluated_at.isoformat(),
+                    },
+                    severity="WARNING",
+                )
+            )
+            raise HoldoutAlreadyUsedError(
+                f"Holdout split starting {split.holdout_start.isoformat()} was already evaluated "
+                f"for lineage '{ver.lineage_family_id}' on {prior_lineage.evaluated_at.isoformat()} "
+                f"(version {prior_lineage.strategy_version_hash[:12]}). Tuning or code changes after "
+                f"looking at the holdout are refused; advance holdout_start to a new unseen period "
+                f"or run in_sample_only=True."
+            )
+
+        # First and only evaluation for this lineage on this holdout split.
         close_df = self.data_store.get_close_matrix()
         membership_df = self.data_store.get_membership_df()
         benchmark = self.data_store.get_benchmark()
-        if veto_symbols is None and self.config.strategy.enable_ai_veto:
-            veto_symbols = {
-                a["symbol"] for a in self.data_store.get_announcements() if a.get("veto")
-            }
-        schedules = self.config.to_domain_cost_schedules()
+        if veto_provider is None:
+            announcements = self.data_store.get_announcements()
+            provider = (
+                self._build_veto_provider(announcements)
+                if self.config.strategy.enable_ai_veto
+                else EMPTY_VETO_PROVIDER
+            )
+        else:
+            provider = veto_provider
+
         report = run_backtest_suite(
             close_df,
             membership_df,
@@ -352,37 +510,29 @@ class TradingFirm:
             self.config.costs,
             initial_capital_inr=self.config.to_decimal_capital(),
             max_position_pct=self.config.risk_limits.max_position_pct,
-            veto_symbols=veto_symbols,
+            veto_provider=provider,
             cost_schedules=schedules,
             holdout_start=self.config.strategy.holdout_start,
-            in_sample_only=in_sample_only,
+            in_sample_only=False,
             clock=clk,
         )
-        registry = SqliteHoldoutRegistry(db_path=self.config.db_file, clock=clk)
-        split = build_holdout_split(self.config.strategy.holdout_start)
-        status = registry.lineage_status(self.config.strategy.name, split.config_hash)
-        report.holdout_status = status.value
-        report.holdout_contaminated = status.value == "BURNED_LINEAGE"
-        if not in_sample_only:
-            ver = build_strategy_version(
-                lineage_family_id=self.config.strategy.name,
-                code_hash="slice_a_v1",
-                params=self.config.strategy.model_dump(mode="json"),
-                data_snapshot_hash=report.checksum,
-                holdout_split=split,
-            )
-            if registry.get_evaluation(ver.strategy_version_hash) is None:
-                rec = registry.record_evaluation(
-                    ver,
-                    {
-                        "total_return_pct": str(report.unseen_holdout.total_return_pct),
-                        "total_costs_inr": str(report.unseen_holdout.total_costs_inr),
-                        "vetoed_signals": report.unseen_holdout.vetoed_signals,
-                        "checksum": report.checksum,
-                    },
-                )
-                report.holdout_status = rec.status.value
-                report.holdout_contaminated = rec.contaminated
+        report.code_hash = code_hash
+        report.data_snapshot_hash = in_sample_hash
+        rec = registry.record_evaluation(
+            ver,
+            {
+                "total_return_pct": str(report.unseen_holdout.total_return_pct),
+                "total_costs_inr": str(report.unseen_holdout.total_costs_inr),
+                "vetoed_signals": report.unseen_holdout.vetoed_signals,
+                "checksum": report.checksum,
+                "sealed_report": report.model_dump(mode="json"),
+            },
+            audit_log=self.audit_log,
+        )
+        report.holdout_status = rec.status.value
+        report.holdout_contaminated = rec.contaminated
+        report.holdout_reused_from_seal = False
+        report.evaluated_at = rec.evaluated_at.isoformat()
         self.last_backtest = report
         self._save_snapshot("last_backtest", report.model_dump_json())
         return report
@@ -568,11 +718,13 @@ class TradingFirm:
             sanitized_items = []
             injection_warnings: list[str] = []
             veto_symbols: list[str] = []
+            veto_events: list[dict[str, str]] = []
             for a in announcements:
                 san = sanitize_untrusted_text(a["headline"], source_label=f"{a['symbol']}:{a['source']}")
                 sanitized_items.append(
                     {
                         "symbol": a["symbol"],
+                        "date": a["date"],
                         "event_type": a["event_type"],
                         "tone": a["tone"],
                         "veto": a["veto"],
@@ -594,6 +746,13 @@ class TradingFirm:
                     )
                 if a["veto"]:
                     veto_symbols.append(a["symbol"])
+                    veto_events.append(
+                        {
+                            "symbol": str(a["symbol"]),
+                            "published_at": str(a["date"]),
+                            "reason": str(a.get("event_type", "adverse_sentiment_veto")),
+                        }
+                    )
 
             missing_rationale = (
                 (simulate_research_first_draft_defect and round_num == 1)
@@ -607,6 +766,7 @@ class TradingFirm:
                 "economic_reason": "" if missing_rationale else "Investor underreaction & slow institutional diffusion; crashes on sharp V-shaped reversals.",
                 "citations": [src_prices.index, src_filings.index],
                 "veto_symbols": sorted(set(veto_symbols)),
+                "veto_events": veto_events,
                 "injection_warnings": injection_warnings,
                 "sanitized_announcements": sanitized_items,
             }
@@ -655,10 +815,24 @@ class TradingFirm:
             )
 
         # ---------- DEPARTMENT 2: BACKTESTING ----------
-        veto_set = set(research_res.deliverable.get("veto_symbols", []))
+        pit_veto_provider = (
+            self._build_veto_provider(
+                [
+                    {
+                        "symbol": ev["symbol"],
+                        "published_at": ev["published_at"],
+                        "reason": ev.get("reason", "adverse_sentiment_veto"),
+                        "veto": True,
+                    }
+                    for ev in research_res.deliverable.get("veto_events", [])
+                ]
+            )
+            if self.config.strategy.enable_ai_veto
+            else EMPTY_VETO_PROVIDER
+        )
 
         def backtest_dev(round_num: int, feedback: str, ctx: dict[str, Any]) -> dict[str, Any]:
-            bt = self.run_backtest(veto_symbols=veto_set)
+            bt = self.run_backtest(veto_provider=pit_veto_provider)
             src_bt = citations.add(
                 "backtest_suite",
                 f"{bt.strategy_name} checksum={bt.checksum}",

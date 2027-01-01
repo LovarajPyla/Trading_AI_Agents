@@ -40,6 +40,17 @@ def compute_checksum(data: Any) -> str:
     return hashlib.sha256(_canonical_json(data).encode("utf-8")).hexdigest()
 
 
+def compute_code_hash_from_sources(named_sources: Iterable[tuple[str, bytes]]) -> str:
+    """Compute deterministic SHA-256 hash over ordered ``(relative_name, content_bytes)`` pairs."""
+    hasher = hashlib.sha256()
+    for name, content in sorted(named_sources, key=lambda item: item[0]):
+        hasher.update(name.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(content)
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
 @dataclass(frozen=True)
 class HoldoutSplitConfig:
     holdout_start: date

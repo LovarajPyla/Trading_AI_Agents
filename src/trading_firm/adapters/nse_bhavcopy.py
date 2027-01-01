@@ -171,6 +171,20 @@ class NseBhavcopyAdapter:
                     all_bars.extend(day_bars)
             cur += timedelta(days=1)
 
+        close_notes: list[str] = []
+        if end_date >= date(2026, 8, 3):
+            close_notes.append(
+                "2026-08-03 CAS phase-1 break (SEBI HO/47/11/11(3)2025-MRD-POD2/I/2765/2026; "
+                "NSE/CMTR/75479): F&O-eligible cash stocks switched from 15:00-15:30 VWAP close "
+                "to Closing Auction Session (15:15-15:35 IST)."
+            )
+        if end_date >= date(2026, 12, 7):
+            close_notes.append(
+                "2026-12-07 CAS revision (SEBI HO/47/11/11(3)2025-MRD-POD2/I/23843/2026; "
+                "NSE/CMTR/77754): continuous trading to 15:30 IST followed by 10-min CAS "
+                "(15:30-15:40 IST); F&O expiry settlement reverted to 15:00-15:30 VWAP."
+            )
+
         all_bars.sort(key=lambda b: (b.trade_date, b.symbol))
         prov = DataProvenance(
             source_name="nse_udiff_bhavcopy",
@@ -178,12 +192,13 @@ class NseBhavcopyAdapter:
             retrieved_at=self._clock.now_utc(),
             adjustment_method="raw_unadjusted_eod",
             license_note=(
-                "Official NSE India EOD UDiFF bhavcopy archive; verify NSE terms of use "
-                "before redistribution or commercial use."
+                "Official NSE India EOD UDiFF bhavcopy archive; NSE Website Terms of Use prohibit "
+                "systematic/automated scraping without consent — explicit CLI import only unless licensed."
             ),
             content_hash=compute_bars_hash(all_bars),
             is_official=True,
             is_synthetic=False,
+            close_methodology_notes=tuple(close_notes),
         )
         return all_bars, prov
 

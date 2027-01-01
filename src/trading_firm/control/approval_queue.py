@@ -263,7 +263,8 @@ class ApprovalQueue:
             )
         )
         updated = self.get(approval_id)
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(f"Approval item '{approval_id}' disappeared after decide()")
         return updated
 
     def mark_execution_outcome(
@@ -295,7 +296,10 @@ class ApprovalQueue:
                 ),
             )
         updated = self.get(approval_id)
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(
+                f"Approval item '{approval_id}' disappeared after mark_execution_outcome()"
+            )
         return updated
 
     def cancel_all_pending(self, reason: str = "Kill switch triggered") -> int:

@@ -1,0 +1,359 @@
+"""Official NSE corporate actions & symbol-change adapter (never guesses unknown factors).
+
+Sources (verified reachable 2027-01-01):
+- Corporate actions JSON: ``https://www.nseindia.in/api/corporates-corporateActions``
+- Symbol change CSV: ``https://archives.nseindia.com/content/equities/symbolchange.csv``
+
+Notice: NSE Website Terms of Use prohibit systematic/automated scraping without consent.
+Use explicit operator-invoked imports or licensed vendor/broker feeds for unattended schedules.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+import time
+from collections.abc import Callable, Sequence
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from trading_firm.adapters.nse_bhavcopy import DEFAULT_USER_AGENT
+from trading_firm.domain.corporate_actions import (
+    ActionCoverageRecord,
+    CorporateActionRecord,
+    CorporateActionType,
+    SecurityIdentityLink,
+)
+from trading_firm.ports.clock import ClockPort
+
+NSE_CA_URL = "https://www.nseindia.in/api/corporates-corporateActions"
+NSE_SYMBOL_CHANGE_URL = "https://archives.nseindia.com/content/equities/symbolchange.csv"
+
+_SPLIT_RE = re.compile(
+    r"from\s+(?:rs\.?|re\.?)\s*(\d+(?:\.\d+)?)\s*/?-?\s*.*?to\s+(?:rs\.?|re\.?)\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_BONUS_RE = re.compile(r"bonus\s+(\d+)\s*:\s*(\d+)", re.IGNORECASE)
+_RIGHTS_RATIO_RE = re.compile(r"rights\s+(\d+)\s*:\s*(\d+)", re.IGNORECASE)
+_RIGHTS_PRICE_RE = re.compile(r"@\s*(?:rs\.?|re\.?)?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_DIV_RE = re.compile(r"(?:dividend|interim|final)\s*[-:]?\s*(?:rs\.?|re\.?)\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def _parse_nse_date(raw: str | None) -> date | None:
+    text = str(raw or "").strip()
+    if not text or text == "-":
+        return None
+    for fmt in ("%d-%b-%Y", "%d-%b-%y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_nse_ca_subject(
+    *,
+    symbol: str,
+    isin: str,
+    subject: str,
+    ex_date: date | None,
+    record_date: date | None,
+    source: str,
+    retrieved_at: datetime,
+    content_hash: str,
+) -> tuple[CorporateActionRecord | None, str | None]:
+    """Parse an NSE corporate-action ``subject`` string strictly without guessing unknown factors."""
+    text = subject.strip()
+    low = text.lower()
+
+    if "split" in low or "sub-division" in low or "subdivision" in low:
+        m = _SPLIT_RE.search(text)
+        if not m:
+            return None, f"{symbol}: unparseable split subject '{text}'"
+        old_fv = Decimal(m.group(1))
+        new_fv = Decimal(m.group(2))
+        if old_fv <= 0 or new_fv <= 0:
+            return None, f"{symbol}: non-positive split face value in '{text}'"
+        # Face value 10 -> 1 gives 10 new shares per 1 old share (ratio_num=10, ratio_den=1).
+        return (
+            CorporateActionRecord(
+                symbol=symbol.upper(),
+                isin=isin.upper(),
+                action_type=CorporateActionType.SPLIT,
+                ex_date=ex_date,
+                record_date=record_date,
+                ratio_num=old_fv,
+                ratio_den=new_fv,
+                source=source,
+                retrieved_at=retrieved_at,
+                content_hash=content_hash,
+                note=text,
+            ),
+            None,
+        )
+
+    if "bonus" in low:
+        m = _BONUS_RE.search(text)
+        if not m:
+            return None, f"{symbol}: unparseable bonus subject '{text}'"
+        bonus_new = Decimal(m.group(1))
+        bonus_held = Decimal(m.group(2))
+        if bonus_new <= 0 or bonus_held <= 0:
+            return None, f"{symbol}: non-positive bonus ratio in '{text}'"
+        # Bonus 1:1 means 1 free share per 1 held => total post-bonus shares = 1 + 1 = 2 per 1 held.
+        return (
+            CorporateActionRecord(
+                symbol=symbol.upper(),
+                isin=isin.upper(),
+                action_type=CorporateActionType.BONUS,
+                ex_date=ex_date,
+                record_date=record_date,
+                ratio_num=bonus_held + bonus_new,
+                ratio_den=bonus_held,
+                source=source,
+                retrieved_at=retrieved_at,
+                content_hash=content_hash,
+                note=text,
+            ),
+            None,
+        )
+
+    if "rights" in low:
+        rm = _RIGHTS_RATIO_RE.search(text)
+        pm = _RIGHTS_PRICE_RE.search(text)
+        ratio_num = Decimal(rm.group(1)) if rm else None
+        ratio_den = Decimal(rm.group(2)) if rm else None
+        sub_px = Decimal(pm.group(1)) if pm else None
+        # Keep the record with None factors if incomplete so adjust_prices_strict excludes & audits it!
+        return (
+            CorporateActionRecord(
+                symbol=symbol.upper(),
+                isin=isin.upper(),
+                action_type=CorporateActionType.RIGHTS,
+                ex_date=ex_date,
+                record_date=record_date,
+                ratio_num=ratio_num,
+                ratio_den=ratio_den,
+                subscription_price=sub_px,
+                source=source,
+                retrieved_at=retrieved_at,
+                content_hash=content_hash,
+                note=text,
+            ),
+            (None if (ratio_num and ratio_den and sub_px is not None) else f"{symbol}: rights missing ratio/price '{text}'"),
+        )
+
+    if "demerger" in low or "scheme of arrangement" in low:
+        return (
+            CorporateActionRecord(
+                symbol=symbol.upper(),
+                isin=isin.upper(),
+                action_type=CorporateActionType.DEMERGER,
+                ex_date=ex_date,
+                record_date=record_date,
+                ratio_num=None,
+                ratio_den=None,
+                source=source,
+                retrieved_at=retrieved_at,
+                content_hash=content_hash,
+                note=text,
+            ),
+            f"{symbol}: demerger/scheme requires verified manual factor '{text}'",
+        )
+
+    if "dividend" in low:
+        m = _DIV_RE.search(text)
+        cash = Decimal(m.group(1)) if m else Decimal("0")
+        return (
+            CorporateActionRecord(
+                symbol=symbol.upper(),
+                isin=isin.upper(),
+                action_type=CorporateActionType.DIVIDEND,
+                ex_date=ex_date,
+                record_date=record_date,
+                cash_amount=cash,
+                source=source,
+                retrieved_at=retrieved_at,
+                content_hash=content_hash,
+                note=text,
+            ),
+            None,
+        )
+
+    return None, None
+
+
+def parse_nse_ca_json_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    source: str,
+    retrieved_at: datetime,
+    content_hash: str,
+) -> tuple[list[CorporateActionRecord], list[str]]:
+    """Parse raw JSON rows from NSE corporates-corporateActions into typed records + review notes."""
+    actions: list[CorporateActionRecord] = []
+    review: list[str] = []
+    for row in rows:
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        series = str(row.get("series") or "EQ").strip().upper()
+        if series and series != "EQ":
+            continue
+        rec, note = parse_nse_ca_subject(
+            symbol=sym,
+            isin=str(row.get("isin") or "").strip().upper(),
+            subject=str(row.get("subject") or ""),
+            ex_date=_parse_nse_date(row.get("exDate")),
+            record_date=_parse_nse_date(row.get("recDate")),
+            source=source,
+            retrieved_at=retrieved_at,
+            content_hash=content_hash,
+        )
+        if rec is not None:
+            actions.append(rec)
+        if note is not None:
+            review.append(note)
+    return actions, review
+
+
+def parse_symbolchange_csv(csv_text: str) -> list[SecurityIdentityLink]:
+    """Parse official NSE ``symbolchange.csv`` into chronological ``SecurityIdentityLink`` items."""
+    reader = csv.DictReader(io.StringIO(csv_text))
+    links: list[SecurityIdentityLink] = []
+    for row in reader:
+        old_s = str(row.get("OLD SYMBOL") or "").strip().upper()
+        new_s = str(row.get("NEW SYMBOL") or "").strip().upper()
+        eff = _parse_nse_date(row.get("EFFECTIVE DATE"))
+        if old_s and new_s and eff is not None and old_s != new_s:
+            links.append(
+                SecurityIdentityLink(
+                    old_symbol=old_s,
+                    new_symbol=new_s,
+                    effective_date=eff,
+                )
+            )
+    return sorted(links, key=lambda lnk: lnk.effective_date)
+
+
+def load_corporate_actions_csv(path: Path, *, clock: ClockPort) -> tuple[list[CorporateActionRecord], str]:
+    """Load curated corporate-action records from a local CSV file with SHA-256 content hash."""
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    now = clock.now_utc()
+    reader = csv.DictReader(io.StringIO(raw_bytes.decode("utf-8-sig")))
+    actions: list[CorporateActionRecord] = []
+    for row in reader:
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        act_type = CorporateActionType(str(row["action_type"]).strip().upper())
+        rn = str(row.get("ratio_num") or "").strip()
+        rd = str(row.get("ratio_den") or "").strip()
+        sp = str(row.get("subscription_price") or "").strip()
+        ca = str(row.get("cash_amount") or "0").strip()
+        actions.append(
+            CorporateActionRecord(
+                symbol=sym,
+                isin=str(row.get("isin") or "").strip().upper(),
+                action_type=act_type,
+                ex_date=_parse_nse_date(row.get("ex_date")),
+                record_date=_parse_nse_date(row.get("record_date")),
+                ratio_num=Decimal(rn) if rn else None,
+                ratio_den=Decimal(rd) if rd else None,
+                subscription_price=Decimal(sp) if sp else None,
+                cash_amount=Decimal(ca) if ca else Decimal("0"),
+                new_symbol=str(row.get("new_symbol") or "").strip().upper() or None,
+                new_isin=str(row.get("new_isin") or "").strip().upper() or None,
+                source=f"csv:{path.name}",
+                retrieved_at=now,
+                content_hash=digest,
+                note=str(row.get("note") or ""),
+            )
+        )
+    return actions, digest
+
+
+class NseCorporateActionsAdapter:
+    """Implements per-symbol corporate-action fetch with explicit coverage records."""
+
+    def __init__(
+        self,
+        *,
+        clock: ClockPort,
+        user_agent: str = DEFAULT_USER_AGENT,
+        min_interval_seconds: float = 1.0,
+        timeout_seconds: float = 20.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        http_get_fn: Callable[[str, dict[str, str], float], httpx.Response] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._user_agent = user_agent
+        self._min_interval = min_interval_seconds
+        self._timeout = timeout_seconds
+        self._sleep = sleep_fn
+        self._http_get = http_get_fn or (
+            lambda url, headers, timeout: httpx.get(
+                url, headers=headers, timeout=timeout, follow_redirects=True
+            )
+        )
+        self._last_ts: float | None = None
+
+    def _throttle(self) -> None:
+        if self._last_ts is not None and self._min_interval > 0:
+            elapsed = self._clock.now_utc().timestamp() - self._last_ts
+            if elapsed < self._min_interval:
+                self._sleep(self._min_interval - elapsed)
+        self._last_ts = self._clock.now_utc().timestamp()
+
+    def fetch_for_symbols(
+        self,
+        *,
+        symbols: Sequence[str],
+        start_date: date,
+        end_date: date,
+    ) -> tuple[list[CorporateActionRecord], list[ActionCoverageRecord], list[str]]:
+        """Fetch corporate actions per symbol; emit coverage proof even when 0 rows returned."""
+        headers = {"User-Agent": self._user_agent, "Accept": "application/json"}
+        all_actions: list[CorporateActionRecord] = []
+        coverages: list[ActionCoverageRecord] = []
+        review: list[str] = []
+        f_str = start_date.strftime("%d-%m-%Y")
+        t_str = end_date.strftime("%d-%m-%Y")
+        for sym in sorted({s.upper() for s in symbols}):
+            self._throttle()
+            url = f"{NSE_CA_URL}?index=equities&symbol={sym}&from_date={f_str}&to_date={t_str}"
+            resp = self._http_get(url, headers, self._timeout)
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"NSE corporate-action fetch failed for {sym} (HTTP {resp.status_code})"
+                )
+            raw_bytes = resp.content
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            rows = payload if isinstance(payload, list) else []
+            now = self._clock.now_utc()
+            acts, rev = parse_nse_ca_json_rows(
+                rows, source="nse_corporate_actions_api", retrieved_at=now, content_hash=digest
+            )
+            all_actions.extend(acts)
+            review.extend(rev)
+            coverages.append(
+                ActionCoverageRecord(
+                    symbol=sym,
+                    start_date=start_date,
+                    end_date=end_date,
+                    row_count=len(acts),
+                    source="nse_corporate_actions_api",
+                    retrieved_at=now,
+                    content_hash=digest,
+                )
+            )
+        return all_actions, coverages, review

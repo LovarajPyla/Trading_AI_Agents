@@ -42,3 +42,30 @@ class LedgerReconciliationAdapter:
             )
             self._latest = status
             return status
+
+    def apply_corporate_action(self, action: object) -> bool:
+        """Adjust expected position quantity (and symbol rename) after a verified corporate action."""
+        from decimal import Decimal
+
+        from trading_firm.domain.corporate_actions import (
+            CorporateActionRecord,
+            apply_action_to_position,
+        )
+
+        if not isinstance(action, CorporateActionRecord):
+            raise TypeError("action must be a CorporateActionRecord")
+        with self._lock:
+            sym = action.symbol.upper()
+            qty = self._expected.get(sym, 0)
+            if qty == 0:
+                return False
+            adj = apply_action_to_position(
+                symbol=sym, quantity=qty, avg_cost=Decimal("0"), action=action
+            )
+            if adj.new_symbol != sym:
+                self._expected.pop(sym, None)
+            if adj.quantity != 0:
+                self._expected[adj.new_symbol] = adj.quantity
+            else:
+                self._expected.pop(adj.new_symbol, None)
+            return adj.applied

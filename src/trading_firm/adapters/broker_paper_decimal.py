@@ -302,3 +302,81 @@ class DecimalPaperBroker:
             )
             for r in rows
         ]
+
+    def apply_corporate_action(self, action: object) -> bool:
+        """Apply a verified corporate action (split, bonus, symbol change) to held positions atomically."""
+        from trading_firm.domain.corporate_actions import (
+            CorporateActionRecord,
+            apply_action_to_position,
+        )
+
+        if not isinstance(action, CorporateActionRecord):
+            raise TypeError("action must be a CorporateActionRecord")
+        now = self._clock.now_utc()
+        sym = action.symbol.upper()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dec_paper_ca_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    applied_at TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    new_symbol TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    old_quantity INTEGER NOT NULL,
+                    new_quantity INTEGER NOT NULL,
+                    old_avg_price TEXT NOT NULL,
+                    new_avg_price TEXT NOT NULL,
+                    reason TEXT NOT NULL
+                )
+                """
+            )
+            row = conn.execute(
+                "SELECT * FROM dec_paper_positions WHERE symbol = ?", (sym,)
+            ).fetchone()
+            if row is None or int(row["quantity"]) == 0:
+                return False
+            old_qty = int(row["quantity"])
+            old_avg = Decimal(str(row["avg_price"]))
+            old_last = Decimal(str(row["last_price"]))
+            adj = apply_action_to_position(
+                symbol=sym, quantity=old_qty, avg_cost=old_avg, action=action
+            )
+            # Adjust last mark price proportionally for splits/bonuses so equity stays continuous.
+            if old_qty > 0 and adj.quantity > 0:
+                new_last = quantize_inr(old_last * Decimal(old_qty) / Decimal(adj.quantity))
+            else:
+                new_last = old_last
+            if adj.new_symbol != sym:
+                conn.execute("DELETE FROM dec_paper_positions WHERE symbol = ?", (sym,))
+            conn.execute(
+                """
+                INSERT INTO dec_paper_positions (symbol, quantity, avg_price, last_price)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    quantity = excluded.quantity,
+                    avg_price = excluded.avg_price,
+                    last_price = excluded.last_price
+                """,
+                (adj.new_symbol, adj.quantity, str(quantize_inr(adj.avg_cost)), str(new_last)),
+            )
+            conn.execute(
+                """
+                INSERT INTO dec_paper_ca_events (
+                    applied_at, symbol, new_symbol, action_type,
+                    old_quantity, new_quantity, old_avg_price, new_avg_price, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now.isoformat(),
+                    sym,
+                    adj.new_symbol,
+                    action.action_type.value,
+                    old_qty,
+                    adj.quantity,
+                    str(old_avg),
+                    str(quantize_inr(adj.avg_cost)),
+                    adj.reason,
+                ),
+            )
+            return adj.applied

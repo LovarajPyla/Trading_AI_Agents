@@ -244,7 +244,12 @@ class BacktestReport(BaseModel):
     data_is_official: bool = False
     data_is_synthetic: bool = False
     data_adjustment_method: str = ""
+    corporate_actions_hash: str = ""
+    membership_hash: str = ""
+    survivorship_missing_pct: str = "0.00"
     survivorship_warning: str = ""
+    excluded_ca_symbols: dict[str, str] = Field(default_factory=dict)
+    close_methodology_notes: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     veto_lag_days: int = 1
     veto_expiry_days: int = 30

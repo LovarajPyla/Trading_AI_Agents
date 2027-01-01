@@ -369,10 +369,128 @@ def import_bhavcopy(
         bars, prov, quality
     )
     firm.data_store.load_ohlcv_bars(bars, prov)
+    cas_note = (
+        "\nClose methodology notes:\n  - " + "\n  - ".join(prov.close_methodology_notes)
+        if prov.close_methodology_notes
+        else ""
+    )
+    mem_meta = firm.data_store.get_membership_meta()
+    ca_meta = firm.data_store.get_corporate_actions_meta()
     console.print(
-        f"[green bold]Imported {len(bars)} real NSE bars[/green bold] ({prov.source_name}, official={prov.is_official})\n"
+        f"[green bold]Imported {len(bars)} real NSE raw bars[/green bold] ({prov.source_name}, official={prov.is_official})\n"
         f"Snapshot: {snap_hash[:16]} → {snap_path}\n"
+        f"Membership loaded: {'YES (' + str(mem_meta['file_hash'])[:12] + ')' if mem_meta else '[yellow]NO — run `trading-firm data import-membership` before backtesting[/yellow]'}\n"
+        f"Corporate actions loaded: {'YES (' + str(ca_meta['file_hash'])[:12] + ')' if ca_meta else '[yellow]NO — run `trading-firm data import-actions` before backtesting[/yellow]'}\n"
         + (f"Warnings: {'; '.join(quality.warnings)}" if quality.warnings else "Quality warnings: none")
+        + cas_note
+    )
+
+
+@data_app.command("import-membership")
+def import_membership(
+    csv_file: Annotated[
+        Path,
+        typer.Option("--csv", help="Reviewed PIT membership CSV with source_pdf_hash per row"),
+    ],
+    require_pdf_hash: bool = typer.Option(True, help="Fail if any interval omits source_pdf_hash"),
+    root: RootOpt = None,
+) -> None:
+    """Import reviewed, content-hashed point-in-time NIFTY 100 membership intervals."""
+    from trading_firm.adapters.nifty_constituents import load_verified_membership_csv
+    from trading_firm.domain.membership import validate_membership_coverage
+
+    firm = _load_firm(root)
+    intervals, file_hash = load_verified_membership_csv(csv_file, require_pdf_hash=require_pdf_hash)
+    cov_start = min(iv.start_date for iv in intervals)
+    cov_end = max(iv.end_date for iv in intervals)
+    validate_membership_coverage(intervals, cov_start, cov_end, require_pdf_hash=require_pdf_hash)
+    firm.data_store.save_verified_membership(
+        intervals,
+        file_hash=file_hash,
+        source_name=f"csv:{csv_file.name}",
+        updated_at=firm.control_plane.clock.now_utc(),
+    )
+    console.print(
+        f"[green bold]Imported {len(intervals)} verified PIT membership interval(s)[/green bold]\n"
+        f"Coverage: {cov_start.isoformat()} → {cov_end.isoformat()} | Hash: {file_hash[:16]}"
+    )
+
+
+@data_app.command("import-actions")
+def import_actions(
+    csv_file: Annotated[
+        Path,
+        typer.Option("--csv", help="Curated corporate-actions CSV"),
+    ],
+    start: str = typer.Option(..., help="Covered start date YYYY-MM-DD"),
+    end: str = typer.Option(..., help="Covered end date YYYY-MM-DD"),
+    root: RootOpt = None,
+) -> None:
+    """Import corporate actions + coverage proof, rebuild adjusted_prices, and flag unexplained jumps."""
+    from datetime import date
+    from decimal import Decimal
+
+    from trading_firm.adapters.nse_corporate_actions import load_corporate_actions_csv
+    from trading_firm.domain.corporate_actions import (
+        ActionCoverageRecord,
+        RawBar,
+        adjust_prices_strict,
+        detect_unexplained_jumps,
+    )
+
+    firm = _load_firm(root)
+    actions, file_hash = load_corporate_actions_csv(csv_file, clock=firm.control_plane.clock)
+    s_date = date.fromisoformat(start)
+    e_date = date.fromisoformat(end)
+    syms = sorted(firm.data_store.get_known_symbols())
+    now = firm.control_plane.clock.now_utc()
+    count_by_sym: dict[str, int] = {}
+    for act in actions:
+        count_by_sym[act.symbol.upper()] = count_by_sym.get(act.symbol.upper(), 0) + 1
+    coverages = [
+        ActionCoverageRecord(
+            symbol=s.upper(),
+            start_date=s_date,
+            end_date=e_date,
+            row_count=count_by_sym.get(s.upper(), 0),
+            source=f"csv:{csv_file.name}",
+            retrieved_at=now,
+            content_hash=file_hash,
+        )
+        for s in syms
+    ]
+    raw_df = firm.data_store.get_close_matrix()
+    raw_bars: list[RawBar] = []
+    if not raw_df.empty:
+        for dt_str in raw_df.index:
+            for sym in raw_df.columns:
+                val = raw_df.loc[dt_str, sym]
+                if val == val:  # skip NaN
+                    dec_p = Decimal(str(round(float(val), 4)))
+                    raw_bars.append(RawBar(date.fromisoformat(str(dt_str)), str(sym), dec_p, dec_p, dec_p, dec_p, 1))
+    adj_res = adjust_prices_strict(
+        raw_bars,
+        actions,
+        factor_tolerance_pct=firm.config.strategy.ca_factor_tolerance_pct,
+        include_dividends=False,
+    )
+    firm.data_store.save_corporate_actions(
+        actions,
+        coverages,
+        file_hash=file_hash,
+        source_name=f"csv:{csv_file.name}",
+        adjustment_method=adj_res.adjustment_method,
+        updated_at=now,
+    )
+    firm.data_store.save_adjusted_bars(adj_res.adjusted_bars)
+    jumps, lookup_syms = detect_unexplained_jumps(
+        adj_res.adjusted_bars, record_date_only_symbols=adj_res.record_date_only_symbols
+    )
+    console.print(
+        f"[green bold]Imported {len(actions)} action(s), covered {len(coverages)} symbol(s)[/green bold]\n"
+        f"Method: {adj_res.adjustment_method} | Hash: {file_hash[:16]}\n"
+        f"Excluded symbols: {adj_res.excluded_symbols or 'none'}\n"
+        f"Unexplained jumps flagged: {len(jumps)} | Per-symbol lookup needed: {list(lookup_syms) or 'none'}"
     )
 
 

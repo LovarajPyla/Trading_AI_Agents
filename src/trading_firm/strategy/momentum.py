@@ -8,6 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 import pandas as pd
 
 from trading_firm.config import StrategyConfig
+from trading_firm.domain.membership import MembershipCoverageError
 from trading_firm.domain.veto import VetoProvider
 from trading_firm.strategy.regime import compute_exposure_scale
 
@@ -53,10 +54,15 @@ def compute_momentum_target_weights(
     end_idx = -(skip + 1)
     start_idx = -lookback
     members = active_members_on_date(membership_df, as_of_date)
+    if not members:
+        raise MembershipCoverageError(
+            f"No active point-in-time index constituents on {as_of_date}; refusing silent "
+            f"fallback to all symbols in the price table (P2)."
+        )
     scores: list[tuple[str, Decimal]] = []
 
     for sym in close_upto_t.columns:
-        if members and sym not in members:
+        if sym not in members:
             continue
         series = close_upto_t[sym]
         raw_end = series.iloc[end_idx]

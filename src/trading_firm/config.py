@@ -82,6 +82,9 @@ class StrategyConfig(BaseModel):
     enable_ai_veto: bool = True
     veto_lag_days: int = 1
     veto_expiry_days: int = 30
+    max_survivorship_missing_pct: Decimal = Decimal("2.0")
+    ca_factor_tolerance_pct: Decimal = Decimal("15.0")
+    dividend_adjustment: Literal["excluded"] = "excluded"
 
 
 class CostModelConfig(BaseModel):

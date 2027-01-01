@@ -36,6 +36,10 @@ from trading_firm.domain.calendar import (
     MarketCalendar,
     check_eod_freshness,
 )
+from trading_firm.domain.corporate_actions import (
+    CorporateActionCoverageError,
+    assert_action_coverage,
+)
 from trading_firm.domain.holdout import (
     HoldoutAlreadyUsedError,
     HoldoutGuard,
@@ -49,9 +53,17 @@ from trading_firm.domain.kill_switch import KillSwitchTrippedError
 from trading_firm.domain.market_data import (
     HONEST_BACKTEST_LIMITATIONS,
     SyntheticDataRefusedError,
+    UnofficialPrimarySourceError,
+    enforce_non_unofficial_primary,
     ensure_non_synthetic,
 )
 from trading_firm.domain.market_profile import MarketProfile
+from trading_firm.domain.membership import (
+    MembershipCoverageError,
+    SurvivorshipLimitExceededError,
+    assert_survivorship_within_limit,
+    validate_membership_coverage,
+)
 from trading_firm.domain.order_gate import OrderRejectedError
 from trading_firm.domain.types import (
     ActorRole,
@@ -409,12 +421,61 @@ class TradingFirm:
 
     def _attach_report_provenance(self, report: BacktestReport) -> None:
         prov = self.data_store.get_provenance()
+        ca_meta = self.data_store.get_corporate_actions_meta()
+        mem_meta = self.data_store.get_membership_meta()
+        surv = self.data_store.survivorship_report()
         report.data_source_name = prov.source_name if prov is not None else "MISSING"
         report.data_is_official = prov.is_official if prov is not None else False
         report.data_is_synthetic = prov.is_synthetic if prov is not None else False
-        report.data_adjustment_method = prov.adjustment_method if prov is not None else "unknown"
-        report.survivorship_warning = self.data_store.survivorship_warning()
+        report.data_adjustment_method = (
+            str(ca_meta["adjustment_method"])
+            if ca_meta is not None
+            else (prov.adjustment_method if prov is not None else "unknown")
+        )
+        report.corporate_actions_hash = str(ca_meta["file_hash"]) if ca_meta is not None else ""
+        report.membership_hash = str(mem_meta["file_hash"]) if mem_meta is not None else ""
+        report.survivorship_missing_pct = str(surv.missing_pct) if surv is not None else "100.00"
+        report.survivorship_warning = (
+            surv.warning
+            if surv is not None
+            else "SURVIVORSHIP-BIAS WARNING: no point-in-time index membership intervals loaded."
+        )
+        report.close_methodology_notes = list(prov.close_methodology_notes) if prov is not None else []
         report.limitations = list(HONEST_BACKTEST_LIMITATIONS)
+
+    def _enforce_slice6_data_gates(self, *, context: str) -> None:
+        prov = self.data_store.get_provenance()
+        ensure_non_synthetic(prov, context=context)
+        if prov is not None:
+            enforce_non_unofficial_primary(prov, context=context)
+        raw_df = self.data_store.get_close_matrix()
+        if raw_df.empty:
+            raise RuntimeError(
+                "No market data loaded. Import real EOD data first via "
+                "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
+            )
+        start_d = date.fromisoformat(str(raw_df.index[0]))
+        end_d = date.fromisoformat(str(raw_df.index[-1]))
+        verified = self.data_store.get_verified_membership()
+        validate_membership_coverage(verified, start_d, end_d, require_pdf_hash=True)
+        surv = self.data_store.survivorship_report()
+        if surv is None:
+            raise MembershipCoverageError("Point-in-time membership report unavailable.")
+        assert_survivorship_within_limit(
+            surv, max_missing_pct=self.config.strategy.max_survivorship_missing_pct
+        )
+        active_syms = sorted({str(c) for c in raw_df.columns})
+        assert_action_coverage(active_syms, start_d, end_d, self.data_store.get_action_coverage())
+        if self.data_store.get_adjusted_close_matrix().empty:
+            raise CorporateActionCoverageError(
+                "Adjusted prices table is empty. Run `trading-firm data import-actions` before backtesting."
+            )
+
+    def _signal_close_matrix(self, *, holdout_guard: HoldoutGuard | None = None) -> Any:
+        adj = self.data_store.get_adjusted_close_matrix(holdout_guard=holdout_guard)
+        if not adj.empty:
+            return adj
+        return self.data_store.get_close_matrix(holdout_guard=holdout_guard)
 
     def run_backtest(
         self,
@@ -430,7 +491,7 @@ class TradingFirm:
                 "`trading-firm data import-bhavcopy --start YYYY-MM-DD --end YYYY-MM-DD`."
             )
         if self._enforce_non_synthetic:
-            ensure_non_synthetic(self.data_store.get_provenance(), context="backtest")
+            self._enforce_slice6_data_gates(context="backtest")
 
         clk = self.control_plane.clock
         schedules = self.config.to_domain_cost_schedules()
@@ -442,7 +503,7 @@ class TradingFirm:
 
         if in_sample_only:
             # Physically exclude holdout dates inside the SQLite data access layer (F5).
-            is_close = self.data_store.get_close_matrix(holdout_guard=guard)
+            is_close = self._signal_close_matrix(holdout_guard=guard)
             membership_df = self.data_store.get_membership_df()
             is_bench = self.data_store.get_benchmark(holdout_guard=guard)
             if veto_provider is None:
@@ -523,7 +584,7 @@ class TradingFirm:
             )
 
         # First and only evaluation for this lineage on this holdout split.
-        close_df = self.data_store.get_close_matrix()
+        close_df = self._signal_close_matrix()
         membership_df = self.data_store.get_membership_df()
         benchmark = self.data_store.get_benchmark()
         if veto_provider is None:
@@ -668,15 +729,24 @@ class TradingFirm:
 
         if self._enforce_non_synthetic:
             try:
-                ensure_non_synthetic(self.data_store.get_provenance(), context="firm.run_cycle")
-            except SyntheticDataRefusedError as exc:
+                self._enforce_slice6_data_gates(context="firm.run_cycle")
+            except (
+                SyntheticDataRefusedError,
+                UnofficialPrimarySourceError,
+                MembershipCoverageError,
+                SurvivorshipLimitExceededError,
+                CorporateActionCoverageError,
+            ) as exc:
+                is_syn = isinstance(exc, SyntheticDataRefusedError)
+                blocked_status = "BLOCKED_SYNTHETIC_DATA" if is_syn else "BLOCKED_DATA_CORRECTNESS"
+                ev_type = "synthetic_data_blocked" if is_syn else "data_correctness_blocked"
                 msg = str(exc)
                 self.audit_log.append(
                     DomainEvent(
-                        event_type="synthetic_data_blocked",
+                        event_type=ev_type,
                         actor_id="control_layer",
                         actor_role=ActorRole.CONTROL_LAYER,
-                        payload={"error": msg},
+                        payload={"error": msg, "exception_type": type(exc).__name__},
                         run_id=run_id,
                         severity="CRITICAL",
                     )
@@ -684,7 +754,7 @@ class TradingFirm:
                 report_md = self.ceo.compose_daily_report(
                     goal=goal,
                     run_id=run_id,
-                    status="BLOCKED_SYNTHETIC_DATA",
+                    status=blocked_status,
                     research=None,
                     backtest=None,
                     execution=None,
@@ -697,7 +767,7 @@ class TradingFirm:
                     run_id=run_id,
                     goal=goal,
                     finished_at=self.control_plane.clock.now_utc(),
-                    status="BLOCKED_SYNTHETIC_DATA",
+                    status=blocked_status,
                     kill_switch_armed=self.kill_switch.is_armed(),
                     escalations=[msg],
                     daily_report_markdown=report_md,

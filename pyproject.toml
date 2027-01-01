@@ -52,7 +52,7 @@ packages = ["src/trading_firm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = [".", "src"]
 addopts = "-q"
 asyncio_default_fixture_loop_scope = "function"
 

@@ -107,14 +107,21 @@ def test_nse_calendar_weekend_holiday_early_close_and_coverage() -> None:
 
 
 def test_firm_refuses_six_month_stale_data_and_sets_real_bar_timestamp(tmp_path: Path) -> None:
+    from tests.fixtures.synthetic_market_data import seed_fixture_store
+
     cfg = load_config(PROJECT_ROOT)
     cfg.firm.db_path = str(tmp_path / "stale.db")
     cfg.firm.kill_switch_file = str(tmp_path / "ks.state")
     cfg.firm.audit_anchor_file = str(tmp_path / "anchor.jsonl")
     cfg.firm.allow_dev_self_sign = True
+    seed_fixture_store(cfg.firm.db_path)
 
     # Exact B1 reproduction date: 2026-12-31 while latest bar is 2026-06-12
-    stale_firm = TradingFirm(cfg, clock=FixedClock(datetime(2026, 12, 31, 15, 0, tzinfo=UTC)))
+    stale_firm = TradingFirm(
+        cfg,
+        clock=FixedClock(datetime(2026, 12, 31, 15, 0, tzinfo=UTC)),
+        enforce_non_synthetic=False,
+    )
     cycle = stale_firm.run_cycle()
     assert cycle.status == "BLOCKED_STALE_DATA"
     assert cycle.proposed_approvals == []
@@ -126,8 +133,9 @@ def test_firm_refuses_six_month_stale_data_and_sets_real_bar_timestamp(tmp_path:
     fresh_cfg.firm.kill_switch_file = str(tmp_path / "ks2.state")
     fresh_cfg.firm.audit_anchor_file = str(tmp_path / "anchor2.jsonl")
     fresh_cfg.firm.allow_dev_self_sign = True
+    seed_fixture_store(fresh_cfg.firm.db_path)
     fresh_now = datetime(2026, 6, 12, 10, 15, tzinfo=UTC)
-    fresh_firm = TradingFirm(fresh_cfg, clock=FixedClock(fresh_now))
+    fresh_firm = TradingFirm(fresh_cfg, clock=FixedClock(fresh_now), enforce_non_synthetic=False)
     fresh_cycle = fresh_firm.run_cycle()
     assert fresh_cycle.status == "AWAITING_OWNER_APPROVAL"
     first_order = fresh_cycle.proposed_approvals[0].order
@@ -145,7 +153,9 @@ def test_firm_refuses_six_month_stale_data_and_sets_real_bar_timestamp(tmp_path:
         coverage_start=date(2026, 1, 1),
         coverage_end=date(2026, 6, 20),
     )
-    uncovered = TradingFirm(fresh_cfg, clock=FixedClock(fresh_now), calendar=tiny_cal)
+    uncovered = TradingFirm(
+        fresh_cfg, clock=FixedClock(fresh_now), calendar=tiny_cal, enforce_non_synthetic=False
+    )
     blocked_cal = uncovered.run_cycle()
     assert blocked_cal.status == "BLOCKED_CALENDAR_COVERAGE"
     assert blocked_cal.proposed_approvals == []
@@ -198,6 +208,8 @@ def test_b4_error_streak_and_b5_utc_window_survives_restart(tmp_path: Path) -> N
 def test_b6_no_implicit_self_sign_and_signature_verified_before_decide(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.fixtures.synthetic_market_data import seed_fixture_store
+
     # Default config refuses startup with neither public key nor explicit allow_dev_self_sign
     monkeypatch.delenv("TRADING_FIRM_OWNER_PUBLIC_KEY", raising=False)
     cfg = load_config(PROJECT_ROOT)
@@ -223,10 +235,12 @@ def test_b6_no_implicit_self_sign_and_signature_verified_before_decide(
     # Bad external Ed25519 signature must leave approval PENDING (NOT APPROVED!)
     owner = Ed25519OwnerSigner.generate()
     wrong = Ed25519OwnerSigner.generate()
+    seed_fixture_store(cfg.firm.db_path)
     firm_ext = TradingFirm(
         cfg,
         owner_public_key_b64=owner.public_key_base64(),
         clock=FixedClock(datetime(2026, 6, 12, 10, 15, tzinfo=UTC)),
+        enforce_non_synthetic=False,
     )
     cycle = firm_ext.run_cycle()
     first = cycle.proposed_approvals[0]
@@ -267,7 +281,12 @@ def test_b6_no_implicit_self_sign_and_signature_verified_before_decide(
     cfg_dev.firm.kill_switch_file = str(tmp_path / "b6_dev.state")
     cfg_dev.firm.audit_anchor_file = str(tmp_path / "b6_dev_anchor.jsonl")
     cfg_dev.firm.allow_dev_self_sign = True
-    f_dev = TradingFirm(cfg_dev, clock=FixedClock(datetime(2026, 6, 12, 10, 15, tzinfo=UTC)))
+    seed_fixture_store(cfg_dev.firm.db_path)
+    f_dev = TradingFirm(
+        cfg_dev,
+        clock=FixedClock(datetime(2026, 6, 12, 10, 15, tzinfo=UTC)),
+        enforce_non_synthetic=False,
+    )
     c_dev = f_dev.run_cycle()
     f_dev.owner_decide_approval(c_dev.proposed_approvals[0].approval_id, approve=True)
     self_signed_events = [

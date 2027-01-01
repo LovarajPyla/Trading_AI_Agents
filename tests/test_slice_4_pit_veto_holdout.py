@@ -11,10 +11,10 @@ from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from tests.fixtures.synthetic_market_data import generate_sample_market_data
 from trading_firm.adapters.clock import FixedClock
 from trading_firm.agents.firm import TradingFirm
 from trading_firm.config import load_config
-from trading_firm.data.sample_data import generate_sample_market_data
 from trading_firm.domain.holdout import (
     HoldoutAlreadyUsedError,
     HoldoutGuard,
